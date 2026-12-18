@@ -8,7 +8,8 @@ DATA=$(mktemp -d)
 BIN=target/release/axerasql
 cargo build --release
 
-start() { "$BIN" --data "$DATA" --port "$PORT" > "$DATA/server.log" 2>&1 & PID=$!; for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return; sleep 0.1; done; cat "$DATA/server.log"; exit 1; }
+export AXERA_USER=app AXERA_PASSWORD=rahasia-uji-123 PGPASSWORD=rahasia-uji-123
+start() { "$BIN" --data "$DATA" --port "$PORT" --user app --password "$AXERA_PASSWORD" > "$DATA/server.log" 2>&1 & PID=$!; for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return; sleep 0.1; done; cat "$DATA/server.log"; exit 1; }
 stop() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
 trap 'stop; rm -rf "$DATA"' EXIT
 PSQL="psql -h 127.0.0.1 -p $PORT -U app -d app -v ON_ERROR_STOP=1 -Atq"
@@ -29,6 +30,18 @@ SQL
 test "$($PSQL -c "SELECT sum(saldo) || '/' || count(*) FROM akun")" = "6000/3"
 test "$($PSQL -c "SELECT saldo FROM akun WHERE nama = 'kas'")" = "1250"
 
+echo "== keamanan: password salah ditolak, hak akses user biasa"
+if PGPASSWORD=salah $PSQL -c "SELECT 1" 2>/dev/null; then echo "password salah DITERIMA"; exit 1; fi
+$PSQL <<'SQL'
+CREATE USER kasir WITH PASSWORD 'kasir-rahasia-1';
+GRANT SELECT ON akun TO kasir;
+SQL
+KASIR="psql -h 127.0.0.1 -p $PORT -U kasir -d app -Atq"
+test "$(PGPASSWORD=kasir-rahasia-1 $KASIR -c "SELECT count(*) FROM akun")" = "3"
+if PGPASSWORD=kasir-rahasia-1 $KASIR -v ON_ERROR_STOP=1 -c "DELETE FROM akun" 2>/dev/null; then echo "DELETE tanpa hak DITERIMA"; exit 1; fi
+if PGPASSWORD=kasir-rahasia-1 $KASIR -v ON_ERROR_STOP=1 -c "DROP TABLE akun" 2>/dev/null; then echo "DROP tanpa hak DITERIMA"; exit 1; fi
+grep -aq "kasir-rahasia-1" "$DATA/axerasql.wal" && { echo "password tersimpan polos di WAL"; exit 1; }
+
 echo "== PHP (PDO pgsql)"
 sed "s/port=5433/port=$PORT/" clients/php/test.php > "$DATA/test.php"
 php "$DATA/test.php" | tee "$DATA/php.out"
@@ -46,4 +59,5 @@ $PSQL -c "CHECKPOINT"
 stop
 start
 test "$($PSQL -c "SELECT nama FROM akun WHERE id = 2")" = "bank"
+test "$(PGPASSWORD=kasir-rahasia-1 $KASIR -c "SELECT count(*) FROM akun")" = "3"
 echo "SEMUA UJI INTEGRASI LULUS"

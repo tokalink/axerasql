@@ -473,6 +473,50 @@ pub enum Statement {
     },
     Checkpoint,
     Deallocate(Option<String>),
+    CreateUser {
+        name: String,
+        /// Password teks biasa, atau verifier "SCRAM-SHA-256$..." (dari WAL).
+        password: Option<String>,
+        superuser: bool,
+        if_not_exists: bool,
+    },
+    AlterUser {
+        name: String,
+        password: Option<String>,
+        superuser: Option<bool>,
+        rename: Option<String>,
+    },
+    DropUser {
+        name: String,
+        if_exists: bool,
+    },
+    /// GRANT/REVOKE hak akses tabel. `tables` kosong = semua tabel.
+    Grant {
+        privs: u8,
+        tables: Vec<String>,
+        user: String,
+        revoke: bool,
+    },
+}
+
+/// Bit hak akses tabel.
+pub const PRIV_SELECT: u8 = 1;
+pub const PRIV_INSERT: u8 = 2;
+pub const PRIV_UPDATE: u8 = 4;
+pub const PRIV_DELETE: u8 = 8;
+pub const PRIV_ALL: u8 = 15;
+
+pub fn priv_names(p: u8) -> String {
+    if p == PRIV_ALL {
+        return "ALL".into();
+    }
+    let mut v = Vec::new();
+    for (b, n) in [(PRIV_SELECT, "SELECT"), (PRIV_INSERT, "INSERT"), (PRIV_UPDATE, "UPDATE"), (PRIV_DELETE, "DELETE")] {
+        if p & b != 0 {
+            v.push(n);
+        }
+    }
+    v.join(", ")
 }
 
 impl Statement {
@@ -687,6 +731,43 @@ impl fmt::Display for Statement {
                 write!(f, ")")
             }
             Statement::Truncate(t) => write!(f, "TRUNCATE {}", quote_ident(t)),
+            Statement::CreateUser { name, password, superuser, .. } => {
+                write!(f, "CREATE USER {}", quote_ident(name))?;
+                if let Some(p) = password {
+                    write!(f, " WITH PASSWORD {}", quote_str(p))?;
+                }
+                if *superuser {
+                    write!(f, " SUPERUSER")?;
+                }
+                Ok(())
+            }
+            Statement::AlterUser { name, password, superuser, rename } => {
+                if let Some(r) = rename {
+                    return write!(f, "ALTER USER {} RENAME TO {}", quote_ident(name), quote_ident(r));
+                }
+                write!(f, "ALTER USER {}", quote_ident(name))?;
+                if let Some(p) = password {
+                    write!(f, " WITH PASSWORD {}", quote_str(p))?;
+                }
+                match superuser {
+                    Some(true) => write!(f, " SUPERUSER"),
+                    Some(false) => write!(f, " NOSUPERUSER"),
+                    None => Ok(()),
+                }
+            }
+            Statement::DropUser { name, .. } => write!(f, "DROP USER {}", quote_ident(name)),
+            Statement::Grant { privs, tables, user, revoke } => {
+                let on = if tables.is_empty() {
+                    "ALL TABLES IN SCHEMA public".to_string()
+                } else {
+                    tables.iter().map(|t| quote_ident(t)).collect::<Vec<_>>().join(", ")
+                };
+                if *revoke {
+                    write!(f, "REVOKE {} ON {} FROM {}", priv_names(*privs), on, quote_ident(user))
+                } else {
+                    write!(f, "GRANT {} ON {} TO {}", priv_names(*privs), on, quote_ident(user))
+                }
+            }
             Statement::AlterTable { table, action } => {
                 write!(f, "ALTER TABLE {} ", quote_ident(table))?;
                 match action {

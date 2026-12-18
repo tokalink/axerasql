@@ -5,7 +5,15 @@ use crate::lexer::{tokenize, Token};
 use crate::value::{DataType, Value};
 
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>, String> {
-    let tokens = tokenize(sql)?;
+    parse_tokens(tokenize(sql)?)
+}
+
+/// Parse SQL dialek MySQL (escape backslash, `?` placeholder, backtick).
+pub fn parse_sql_mysql(sql: &str) -> Result<Vec<Statement>, String> {
+    parse_tokens(crate::lexer::tokenize_dialect(sql, true)?)
+}
+
+fn parse_tokens(tokens: Vec<Token>) -> Result<Vec<Statement>, String> {
     let mut p = Parser { tokens, pos: 0 };
     let mut stmts = Vec::new();
     loop {
@@ -170,7 +178,11 @@ impl Parser {
             "insert" | "replace" => self.parse_insert(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
+            "alter" if matches!(self.peek_at(1), Some(Token::Ident(w)) if w == "user" || w == "role") => {
+                self.parse_alter_user()
+            }
             "alter" => self.parse_alter(),
+            "grant" | "revoke" => self.parse_grant(),
             "truncate" => {
                 self.pos += 1;
                 self.eat_kw("table");
@@ -256,8 +268,142 @@ impl Parser {
         }
     }
 
+    fn parse_user_options(
+        &mut self,
+        password: &mut Option<String>,
+        superuser: &mut Option<bool>,
+    ) -> Result<(), String> {
+        self.eat_kw("with");
+        loop {
+            if self.eat_kw("password") || (self.eat_kw("identified") && self.expect_kw("by").is_ok()) {
+                match self.next() {
+                    Some(Token::Str(p)) => *password = Some(p),
+                    Some(Token::Ident(n)) if n == "null" => *password = None,
+                    _ => return Err("PASSWORD harus berupa string".into()),
+                }
+            } else if self.eat_kw("encrypted") {
+                continue;
+            } else if self.eat_kw("superuser") {
+                *superuser = Some(true);
+            } else if self.eat_kw("nosuperuser") {
+                *superuser = Some(false);
+            } else if let Some(Token::Ident(w)) = self.peek() {
+                // LOGIN, CREATEDB, INHERIT, dll.: diterima & diabaikan
+                if matches!(w.as_str(), "login" | "nologin" | "createdb" | "nocreatedb" | "createrole" | "nocreaterole" | "inherit" | "noinherit" | "replication" | "noreplication" | "bypassrls" | "nobypassrls") {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Nama user; gaya MySQL 'user'@'host' (host diabaikan).
+    fn parse_user_name(&mut self) -> Result<String, String> {
+        let name = match self.next() {
+            Some(Token::Str(s)) => s,
+            Some(Token::Ident(s)) | Some(Token::QuotedIdent(s)) => s,
+            _ => return Err("nama user tidak valid".into()),
+        };
+        if let Some(Token::Ident(at)) = self.peek() {
+            if at.starts_with('@') {
+                self.pos += 1;
+            }
+        }
+        Ok(name)
+    }
+
+    fn parse_alter_user(&mut self) -> Result<Statement, String> {
+        self.expect_kw("alter")?;
+        self.next();
+        let name = self.parse_user_name()?;
+        if self.eat_kw("rename") {
+            self.expect_kw("to")?;
+            let r = self.parse_ident()?;
+            return Ok(Statement::AlterUser { name, password: None, superuser: None, rename: Some(r) });
+        }
+        let (mut password, mut superuser) = (None, None);
+        self.parse_user_options(&mut password, &mut superuser)?;
+        Ok(Statement::AlterUser { name, password, superuser, rename: None })
+    }
+
+    fn parse_grant(&mut self) -> Result<Statement, String> {
+        let revoke = matches!(self.next(), Some(Token::Ident(w)) if w == "revoke");
+        let mut privs = 0u8;
+        loop {
+            let w = self.parse_ident()?;
+            privs |= match w.as_str() {
+                "all" => {
+                    self.eat_kw("privileges");
+                    PRIV_ALL
+                }
+                "select" => PRIV_SELECT,
+                "insert" => PRIV_INSERT,
+                "update" => PRIV_UPDATE,
+                "delete" | "truncate" => PRIV_DELETE,
+                "references" | "trigger" | "usage" => 0,
+                other => return Err(format!("hak akses tidak dikenal: {}", other)),
+            };
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect_kw("on")?;
+        let mut tables = Vec::new();
+        if self.eat_kw("all") {
+            self.expect_kw("tables")?;
+            if self.eat_kw("in") {
+                self.expect_kw("schema")?;
+                self.parse_ident()?;
+            }
+        } else {
+            self.eat_kw("table");
+            loop {
+                // MySQL: db.* atau *.*
+                if self.eat(&Token::Star) {
+                    if self.eat(&Token::Dot) {
+                        self.eat(&Token::Star);
+                    }
+                    tables.clear();
+                    break;
+                }
+                let first = self.parse_ident()?;
+                if self.eat(&Token::Dot) {
+                    if self.eat(&Token::Star) {
+                        tables.clear();
+                        break;
+                    }
+                    tables.push(self.parse_ident()?);
+                } else {
+                    tables.push(first);
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if revoke {
+            self.expect_kw("from")?;
+        } else {
+            self.expect_kw("to")?;
+        }
+        let user = self.parse_user_name()?;
+        self.skip_rest();
+        Ok(Statement::Grant { privs, tables, user, revoke })
+    }
+
     fn parse_create(&mut self) -> Result<Statement, String> {
         self.expect_kw("create")?;
+        if self.eat_kw("user") || self.eat_kw("role") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.parse_user_name()?;
+            let (mut password, mut superuser) = (None, None);
+            self.parse_user_options(&mut password, &mut superuser)?;
+            return Ok(Statement::CreateUser { name, password, superuser: superuser.unwrap_or(false), if_not_exists });
+        }
         if self.is_kw("database") || self.is_kw("schema") {
             return Err(
                 "AxeraSQL tahap ini baru punya satu database (axerasql) dan schema public; buat tabel langsung di sana".into(),
@@ -667,6 +813,11 @@ impl Parser {
 
     fn parse_drop(&mut self) -> Result<Statement, String> {
         self.expect_kw("drop")?;
+        if self.eat_kw("user") || self.eat_kw("role") {
+            let if_exists = self.parse_if_exists_kw();
+            let name = self.parse_user_name()?;
+            return Ok(Statement::DropUser { name, if_exists });
+        }
         let is_index = if self.eat_kw("index") {
             true
         } else {

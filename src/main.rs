@@ -14,8 +14,19 @@ Opsi server:
   --data <folder>      folder data (default ./data)
   --memory             tanpa file (data hilang saat server mati)
   --fsync              fsync setiap commit (paling aman, lebih lambat)
-  --password <pw>      wajibkan password (cleartext)
-  --log-queries        tampilkan setiap query yang diterima (untuk debug)
+
+Keamanan:
+  --user <nama>        nama user admin (default postgres)
+  --password <pw>      password user admin; disimpan sebagai hash SCRAM-SHA-256
+                       (wajib bila --host bukan localhost)
+  --auth <mode>        scram (default) | password (cleartext, untuk klien lama)
+  --max-connections N  batas koneksi bersamaan (default 500)
+  --max-message MB     ukuran maksimum satu pesan/query (default 64)
+  --log-queries        tampilkan setiap query (password disamarkan)
+
+User lain dibuat lewat SQL:
+  CREATE USER kasir WITH PASSWORD 'rahasia';
+  GRANT SELECT, INSERT ON transaksi TO kasir;
 ";
 
 fn main() {
@@ -33,7 +44,10 @@ fn main() {
     let mut data = PathBuf::from("./data");
     let mut memory = false;
     let mut fsync = false;
-    let mut password = None;
+    let mut password: Option<String> = None;
+    let mut user = "postgres".to_string();
+    let mut auth = pgwire::AuthMode::Scram;
+    let mut limits = pgwire::Limits::default();
     let mut log_queries = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -44,6 +58,27 @@ fn main() {
             "--memory" => memory = true,
             "--fsync" => fsync = true,
             "--password" => password = it.next(),
+            "--user" => user = it.next().unwrap_or(user),
+            "--auth" => {
+                auth = match it.next().as_deref() {
+                    Some("scram") | Some("scram-sha-256") => pgwire::AuthMode::Scram,
+                    Some("password") | Some("cleartext") => pgwire::AuthMode::Password,
+                    other => {
+                        eprintln!("--auth tidak dikenal: {:?} (pakai scram atau password)", other);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--max-connections" => {
+                limits.max_connections = it.next().and_then(|v| v.parse().ok()).unwrap_or(limits.max_connections)
+            }
+            "--max-message" => {
+                limits.max_message = it
+                    .next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|mb| mb.clamp(1, 1024) << 20)
+                    .unwrap_or(limits.max_message)
+            }
             "--log-queries" => log_queries = true,
             "-h" | "--help" => {
                 print!("{}", HELP);
@@ -74,7 +109,38 @@ fn main() {
             t.elapsed()
         );
     }
-    let shared = pgwire::Shared::new(db, password);
+    let mut db = db;
+    if let Some(pw) = &password {
+        if pw.len() < 8 {
+            eprintln!("peringatan: password kurang dari 8 karakter; gunakan password yang lebih kuat");
+        }
+        if let Err(e) = db.ensure_admin(&user, pw) {
+            eprintln!("gagal menyiapkan user admin: {}", e);
+            std::process::exit(1);
+        }
+    }
+    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if !db.has_users() {
+        if !loopback {
+            eprintln!(
+                "DITOLAK: --host {} membuka server ke jaringan tanpa password.\n\
+                 Jalankan dengan --password <pw> (dan opsional --user <nama>).",
+                host
+            );
+            std::process::exit(2);
+        }
+        eprintln!("mode tanpa password (hanya localhost). Pakai --password untuk mengaktifkan login.");
+    } else {
+        let users = db.user_names();
+        eprintln!(
+            "login wajib ({:?}); user terdaftar: {}",
+            auth,
+            users.iter().map(|(n, su)| if *su { format!("{} (superuser)", n) } else { n.clone() }).collect::<Vec<_>>().join(", ")
+        );
+    }
+    let shared = pgwire::Shared::new(db);
+    *shared.auth_mode.lock().unwrap() = auth;
+    *shared.limits.lock().unwrap() = limits;
     shared
         .log_queries
         .store(log_queries, std::sync::atomic::Ordering::Relaxed);

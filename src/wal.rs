@@ -53,6 +53,7 @@ impl Wal {
             good_len = pos as u64;
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        restrict_permissions(path);
         if file.metadata()?.len() != good_len {
             file.set_len(good_len)?;
         }
@@ -107,6 +108,7 @@ impl Wal {
         let tmp = self.path.with_extension("tmp");
         {
             let mut w = io::BufWriter::new(File::create(&tmp)?);
+            restrict_permissions(&tmp);
             for r in records {
                 w.write_all(&(r.len() as u32).to_le_bytes())?;
                 w.write_all(r)?;
@@ -307,4 +309,17 @@ pub fn decode_record(b: &[u8]) -> Result<Vec<LogEntry>, String> {
         });
     }
     Ok(out)
+}
+
+/// File data hanya boleh dibaca pemiliknya (chmod 600) di Unix.
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }

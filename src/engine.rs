@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 mod ddl;
 mod query;
+mod users;
+pub use users::User;
 
 pub type TxId = u64;
 
@@ -651,6 +653,7 @@ enum Undo {
     DropIndex { table: String, index: Index },
     /// Kembalikan seluruh tabel ke salinan sebelum ALTER/TRUNCATE.
     RestoreTable { current: String, old: Box<Table> },
+    Users(HashMap<String, User>),
 }
 
 #[derive(Default)]
@@ -672,6 +675,8 @@ pub struct Database {
     /// true: COMMIT langsung menulis WAL ke file. Server mematikannya lalu
     /// menulis sendiri di luar lock (group commit).
     auto_flush: bool,
+    users: HashMap<String, User>,
+    auth_epoch: u64,
 }
 
 const NO_COLUMNS: &[Column] = &[];
@@ -689,6 +694,8 @@ impl Database {
             wal: None,
             txns: HashMap::new(),
             next_table_id: 1,
+            users: HashMap::new(),
+            auth_epoch: 1,
             last_commit_seq: 0,
             auto_flush: true,
         }
@@ -891,6 +898,10 @@ impl Database {
                     self.tables.remove(&current);
                     self.tables.insert(old.name.clone(), *old);
                 }
+                Undo::Users(u) => {
+                    self.users = u;
+                    self.auth_epoch += 1;
+                }
             }
         }
         let mut cur: Option<(u64, String)> = None;
@@ -980,6 +991,10 @@ impl Database {
     fn execute_write(&mut self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
         match stmt {
             Statement::CreateTable { .. } => self.create_table(tx, stmt),
+            Statement::CreateUser { .. }
+            | Statement::AlterUser { .. }
+            | Statement::DropUser { .. }
+            | Statement::Grant { .. } => self.exec_user_stmt(tx, stmt),
             Statement::Truncate(name) => self.truncate(tx, stmt, name),
             Statement::AlterTable { table, action } => self.alter_table(tx, stmt, table, action),
             Statement::DropTable { name, if_exists } => {
@@ -2060,9 +2075,10 @@ impl Database {
                 records.push(enc.finish());
             }
         }
-        if !fks.is_empty() {
+        let users = self.user_snapshot();
+        if !fks.is_empty() || !users.is_empty() {
             let mut enc = TxnEncoder::default();
-            for f in &fks {
+            for f in fks.iter().chain(users.iter()) {
                 enc.sql(&f.to_string());
             }
             records.push(enc.finish());

@@ -3,7 +3,14 @@ use tokio_postgres::NoTls;
 
 #[tokio::main]
 async fn main() -> Result<(), tokio_postgres::Error> {
-    let (mut client, conn) = tokio_postgres::connect("host=127.0.0.1 port=5433 user=app dbname=app", NoTls).await?;
+    let (mut client, conn) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port=5433 user={} password='{}' dbname=app",
+            std::env::var("AXERA_USER").unwrap_or("app".into()),
+            std::env::var("AXERA_PASSWORD").unwrap_or_default()
+        ),
+        NoTls,
+    ).await?;
     tokio::spawn(conn);
     client.batch_execute("DROP TABLE IF EXISTS rs_jurnal; CREATE TABLE rs_jurnal (id BIGINT PRIMARY KEY, akun TEXT NOT NULL, debit DOUBLE PRECISION, kredit DOUBLE PRECISION)").await?;
     let ins = client.prepare("INSERT INTO rs_jurnal VALUES ($1, $2, $3, $4)").await?;

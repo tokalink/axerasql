@@ -27,30 +27,130 @@ use std::time::Duration;
 //    transaksi itu selesai lalu mengulang statement (seperti row lock PostgreSQL).
 //  * Deadlock (A menunggu B, B menunggu A) dideteksi dan salah satu dibatalkan.
 
+/// Cara klien PostgreSQL membuktikan password.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AuthMode {
+    /// SCRAM-SHA-256: password tidak pernah dikirim (default, paling aman)
+    Scram,
+    /// cleartext: untuk klien lama yang belum mendukung SCRAM
+    Password,
+}
+
+/// Batasan & pengaturan keamanan server.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub max_connections: usize,
+    pub max_message: usize,
+    /// batas waktu menyelesaikan login (melawan slowloris)
+    pub auth_timeout: Duration,
+    /// jumlah gagal login sebelum IP diblokir sementara
+    pub max_auth_failures: u32,
+    pub block_time: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_connections: 500,
+            max_message: 64 << 20,
+            auth_timeout: Duration::from_secs(15),
+            max_auth_failures: 5,
+            block_time: Duration::from_secs(60),
+        }
+    }
+}
+
 pub struct Shared {
     db: RwLock<Database>,
     wal: Option<Arc<Wal>>,
     /// Graf tunggu: transaksi -> transaksi yang ditunggu.
     waits: Mutex<HashMap<TxId, TxId>>,
     cv: Condvar,
-    password: Option<String>,
     next_id: AtomicU64,
     /// Tulis setiap query ke stderr (opsi --log-queries).
     pub log_queries: AtomicBool,
+    pub auth_mode: Mutex<AuthMode>,
+    pub limits: Mutex<Limits>,
+    connections: std::sync::atomic::AtomicUsize,
+    /// IP -> (jumlah gagal, waktu gagal pertama / blokir)
+    failures: Mutex<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
 }
 
 impl Shared {
-    pub fn new(mut db: Database, password: Option<String>) -> Arc<Shared> {
+    pub fn new(mut db: Database) -> Arc<Shared> {
         let wal = db.wal_handle();
         Arc::new(Shared {
             db: RwLock::new(db),
             wal,
             waits: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
-            password,
             next_id: AtomicU64::new(1),
             log_queries: AtomicBool::new(false),
+            auth_mode: Mutex::new(AuthMode::Scram),
+            limits: Mutex::new(Limits::default()),
+            connections: std::sync::atomic::AtomicUsize::new(0),
+            failures: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Ambil jatah koneksi; None bila penuh.
+    pub fn acquire_conn(self: &Arc<Self>) -> Option<ConnGuard> {
+        let max = self.limits().max_connections;
+        let n = self.connections.fetch_add(1, Ordering::SeqCst);
+        if n >= max {
+            self.connections.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ConnGuard(self.clone()))
+    }
+
+    /// true bila IP sedang diblokir karena terlalu sering gagal login.
+    pub fn is_blocked(&self, ip: std::net::IpAddr) -> bool {
+        let l = self.limits();
+        let mut f = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        match f.get(&ip) {
+            Some((n, t)) if *n >= l.max_auth_failures => {
+                if t.elapsed() < l.block_time {
+                    true
+                } else {
+                    f.remove(&ip);
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub fn auth_failed(&self, ip: std::net::IpAddr, user: &str) {
+        let l = self.limits();
+        let mut f = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let e = f.entry(ip).or_insert((0, std::time::Instant::now()));
+        if e.1.elapsed() > l.block_time {
+            *e = (0, std::time::Instant::now());
+        }
+        e.0 += 1;
+        if e.0 >= l.max_auth_failures {
+            e.1 = std::time::Instant::now();
+            eprintln!("[keamanan] IP {} diblokir {:?} setelah {} kali gagal login (user \"{}\")", ip, l.block_time, e.0, user);
+        } else {
+            eprintln!("[keamanan] login gagal dari {} (user \"{}\")", ip, user);
+        }
+        if f.len() > 100_000 {
+            f.retain(|_, (_, t)| t.elapsed() < l.block_time);
+        }
+    }
+
+    pub fn auth_ok(&self, ip: std::net::IpAddr) {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip);
+    }
+
+    /// Akses database untuk lapisan protokol lain (MySQL).
+    pub fn db_read(&self) -> RwLockReadGuard<'_, Database> {
+        self.read()
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, Database> {
@@ -111,6 +211,194 @@ impl Shared {
     }
 }
 
+/// Melepas jatah koneksi saat koneksi selesai.
+pub struct ConnGuard(Arc<Shared>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Sesi yang sudah login: dipakai bersama protokol PostgreSQL & MySQL.
+pub struct Session {
+    pub shared: Arc<Shared>,
+    pub id: u64,
+    pub tx: TxId,
+    pub in_txn: bool,
+    pub txn_failed: bool,
+    /// None = mode tanpa autentikasi (localhost tanpa user terdaftar)
+    pub user: Option<String>,
+    superuser: bool,
+    epoch: u64,
+}
+
+impl Session {
+    pub fn new(shared: Arc<Shared>, id: u64) -> Session {
+        Session { shared, id, tx: id, in_txn: false, txn_failed: false, user: None, superuser: true, epoch: 0 }
+    }
+
+    pub fn login(&mut self, user: Option<String>) {
+        self.user = user;
+        self.epoch = 0;
+    }
+
+    fn check_access(&mut self, db: &Database, stmt: &Statement) -> Result<(), DbError> {
+        if self.user.is_none() {
+            return Ok(());
+        }
+        if self.epoch != db.auth_epoch() {
+            self.epoch = db.auth_epoch();
+            self.superuser = self
+                .user
+                .as_deref()
+                .and_then(|u| db.user(u))
+                .map_or(false, |u| u.superuser);
+        }
+        if self.superuser {
+            return Ok(());
+        }
+        db.check_access(self.user.as_deref(), stmt)
+    }
+
+    pub fn cleanup(&mut self) {
+        if self.in_txn {
+            self.shared.write().rollback(self.tx);
+            self.in_txn = false;
+            self.shared.notify();
+        }
+    }
+
+    /// Jalankan satu statement dengan aturan hak akses, kunci, dan transaksi yang tepat.
+    pub fn run_stmt(&mut self, stmt: &Statement) -> Result<QueryResult, DbError> {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_stmt_inner(stmt)));
+        match r {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("[koneksi {}] PANIC saat menjalankan statement; transaksi dibatalkan", self.id);
+                if self.in_txn {
+                    self.shared.write().mark_failed(self.tx);
+                    self.txn_failed = true;
+                }
+                Err(DbError::new("XX000", "kesalahan internal server; statement dibatalkan"))
+            }
+        }
+    }
+
+    fn run_stmt_inner(&mut self, stmt: &Statement) -> Result<QueryResult, DbError> {
+        let sh = self.shared.clone();
+        if self.user.is_some() && !matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback) {
+            let db = sh.read();
+            self.check_access(&db, stmt)?;
+        }
+        match stmt {
+            Statement::Begin => {
+                if !self.in_txn {
+                    self.tx = sh.new_tx();
+                    self.in_txn = true;
+                    self.txn_failed = false;
+                }
+                let r = sh.write().begin(self.tx);
+                Ok(r)
+            }
+            Statement::Commit | Statement::Rollback => {
+                let r = sh.exec_write(stmt, self.tx);
+                if self.in_txn {
+                    self.in_txn = false;
+                    self.txn_failed = false;
+                    self.tx = sh.new_tx();
+                    sh.notify();
+                }
+                r
+            }
+            s if s.is_read_only() => {
+                let r = {
+                    let db = sh.read();
+                    if self.in_txn && db.transaction_failed(self.tx) {
+                        Err(DbError::new(
+                            "25P02",
+                            "transaksi sudah gagal, perintah diabaikan sampai ROLLBACK",
+                        ))
+                    } else {
+                        db.execute_read(s, self.tx)
+                    }
+                };
+                if r.is_err() && self.in_txn {
+                    sh.write().mark_failed(self.tx);
+                    self.txn_failed = true;
+                }
+                r
+            }
+            s => loop {
+                let r = sh.exec_write(s, self.tx);
+                match r {
+                    Err(e) if e.wait_for.is_some() => {
+                        if let Err(d) = sh.wait_for(self.tx, e.wait_for.unwrap()) {
+                            if self.in_txn {
+                                sh.write().mark_failed(self.tx);
+                                self.txn_failed = true;
+                            }
+                            return Err(d);
+                        }
+                    }
+                    r => {
+                        if r.is_err() && self.in_txn {
+                            self.txn_failed = true;
+                        }
+                        return r;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Sembunyikan password di log query.
+pub fn mask_secrets(sql: &str) -> String {
+    let lower = sql.to_lowercase();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while let Some(p) = lower[i..].find("password").or_else(|| lower[i..].find("identified by")) {
+        let start = i + p;
+        out.push_str(&sql[i..start]);
+        // salin kata kunci, lalu ganti string berikutnya dengan ***
+        let rest = &sql[start..];
+        match rest.find('\'') {
+            Some(q1) => {
+                out.push_str(&rest[..q1]);
+                out.push_str("'***'");
+                let after = &rest[q1 + 1..];
+                let mut end = after.len();
+                let b = after.as_bytes();
+                let mut k = 0;
+                while k < b.len() {
+                    if b[k] == b'\'' {
+                        if k + 1 < b.len() && b[k + 1] == b'\'' {
+                            k += 2;
+                            continue;
+                        }
+                        end = k + 1;
+                        break;
+                    }
+                    k += 1;
+                }
+                i = start + q1 + 1 + end;
+            }
+            None => {
+                out.push_str(rest);
+                i = sql.len();
+            }
+        }
+        if i >= sql.len() {
+            break;
+        }
+    }
+    if i < sql.len() {
+        out.push_str(&sql[i..]);
+    }
+    out
+}
+
 pub fn serve(addr: &str, shared: Arc<Shared>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     eprintln!("AxeraSQL siap di {} (protokol PostgreSQL)", addr);
@@ -119,16 +407,33 @@ pub fn serve(addr: &str, shared: Arc<Shared>) -> io::Result<()> {
         let shared = shared.clone();
         std::thread::spawn(move || {
             let _ = stream.set_nodelay(true);
+            let Some(_guard) = shared.acquire_conn() else {
+                reject_pg(stream, "53300", "terlalu banyak koneksi");
+                return;
+            };
             let id = shared.new_tx();
             let mut conn = match Conn::new(stream, shared, id) {
                 Ok(c) => c,
                 Err(_) => return,
             };
             let _ = conn.run();
-            conn.cleanup();
+            conn.sess.cleanup();
         });
     }
     Ok(())
+}
+
+/// Kirim ErrorResponse lalu tutup (sebelum startup selesai).
+fn reject_pg(mut stream: TcpStream, code: &str, msg: &str) {
+    let mut b = Vec::new();
+    for (k, v) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', msg)] {
+        b.push(k);
+        put_cstr(&mut b, v);
+    }
+    b.push(0);
+    let mut m = Vec::new();
+    put_msg(&mut m, b'E', &b);
+    let _ = stream.write_all(&m);
 }
 
 // ---------------------------------------------------------------------------
@@ -148,14 +453,11 @@ struct Portal {
 struct Conn {
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
-    shared: Arc<Shared>,
-    id: u64,
-    /// ID transaksi saat ini (baru setiap BEGIN, tidak pernah dipakai ulang).
-    tx: TxId,
+    sess: Session,
+    peer: std::net::IpAddr,
+    max_message: usize,
     statements: HashMap<String, Prepared>,
     portals: HashMap<String, Portal>,
-    in_txn: bool,
-    txn_failed: bool,
     skip_until_sync: bool,
 }
 
@@ -368,26 +670,18 @@ fn decode_param(raw: Option<&[u8]>, fmt: i16, t: DataType) -> Result<Value, DbEr
 
 impl Conn {
     fn new(stream: TcpStream, shared: Arc<Shared>, id: u64) -> io::Result<Conn> {
+        let peer = stream.peer_addr()?.ip();
+        let max_message = shared.limits().max_message;
         Ok(Conn {
             reader: BufReader::with_capacity(64 * 1024, stream.try_clone()?),
             writer: BufWriter::with_capacity(64 * 1024, stream),
-            shared,
-            id,
-            tx: id,
+            sess: Session::new(shared, id),
+            peer,
+            max_message,
             statements: HashMap::new(),
             portals: HashMap::new(),
-            in_txn: false,
-            txn_failed: false,
             skip_until_sync: false,
         })
-    }
-
-    fn cleanup(&mut self) {
-        if self.in_txn {
-            self.shared.write().rollback(self.tx);
-            self.in_txn = false;
-            self.shared.notify();
-        }
     }
 
     fn read_i32(&mut self) -> io::Result<i32> {
@@ -400,7 +694,12 @@ impl Conn {
         let mut tag = [0u8; 1];
         self.reader.read_exact(&mut tag)?;
         let len = self.read_i32()?;
-        if !(4..=1 << 30).contains(&len) {
+        if len < 4 || len as usize - 4 > self.max_message {
+            let _ = self.send_error(&DbError::new(
+                "54000",
+                format!("pesan terlalu besar (maks {} byte, atur dengan --max-message)", self.max_message),
+            ));
+            let _ = self.writer.flush();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "panjang pesan tidak valid",
@@ -433,9 +732,9 @@ impl Conn {
     }
 
     fn ready(&mut self) -> io::Result<()> {
-        let status = if !self.in_txn {
+        let status = if !self.sess.in_txn {
             b'I'
-        } else if self.txn_failed {
+        } else if self.sess.txn_failed {
             b'E'
         } else {
             b'T'
@@ -445,6 +744,15 @@ impl Conn {
     }
 
     fn startup(&mut self) -> io::Result<bool> {
+        let shared = self.sess.shared.clone();
+        if shared.is_blocked(self.peer) {
+            self.send_fatal("28000", "terlalu banyak percobaan login gagal; coba lagi nanti")?;
+            return Ok(false);
+        }
+        let limits = shared.limits();
+        let stream = self.writer.get_ref();
+        let _ = stream.set_read_timeout(Some(limits.auth_timeout));
+        let mut params: HashMap<String, String> = HashMap::new();
         loop {
             let len = self.read_i32()?;
             if !(8..=10_000).contains(&len) {
@@ -459,22 +767,48 @@ impl Conn {
                     self.writer.write_all(b"N")?;
                     self.writer.flush()?;
                 }
-                196608 => break,
+                80877102 => return Ok(false), // CancelRequest: belum didukung
+                196608 => {
+                    let mut b = Body::new(&body[4..]);
+                    while let Ok(k) = b.cstr() {
+                        if k.is_empty() {
+                            break;
+                        }
+                        let v = b.cstr().unwrap_or_default();
+                        params.insert(k, v);
+                    }
+                    break;
+                }
                 _ => return Ok(false),
             }
         }
-        if let Some(pw) = self.shared.password.clone() {
-            self.send(b'R', &3i32.to_be_bytes())?; // minta password cleartext
-            self.writer.flush()?;
-            let (tag, body) = self.read_msg()?;
-            let given = Body::new(&body).cstr().unwrap_or_default();
-            if tag != b'p' || given != pw {
-                self.send_error(&DbError::new("28P01", "autentikasi password gagal"))?;
-                self.writer.flush()?;
+        let user = params.get("user").cloned().unwrap_or_default();
+        let has_users = shared.read().has_users();
+        if has_users {
+            let mode = *shared.auth_mode.lock().unwrap_or_else(|e| e.into_inner());
+            let creds = shared.read().user(&user).and_then(|u| u.creds.clone());
+            let ok = match mode {
+                AuthMode::Scram => self.auth_scram(&user, creds)?,
+                AuthMode::Password => {
+                    self.send(b'R', &3i32.to_be_bytes())?;
+                    self.writer.flush()?;
+                    let (tag, body) = self.read_msg()?;
+                    let given = Body::new(&body).cstr().unwrap_or_default();
+                    tag == b'p' && creds.map_or(false, |c| c.check_plain(&given))
+                }
+            };
+            if !ok {
+                shared.auth_failed(self.peer, &user);
+                std::thread::sleep(Duration::from_millis(300));
+                self.send_fatal("28P01", &format!("autentikasi password gagal untuk user \"{}\"", user))?;
                 return Ok(false);
             }
+            shared.auth_ok(self.peer);
+            self.sess.login(Some(user));
         }
+        let _ = self.writer.get_ref().set_read_timeout(None);
         self.send(b'R', &0i32.to_be_bytes())?;
+        let su = self.sess.user.as_deref().map_or(true, |u| shared.read().user(u).map_or(false, |x| x.superuser));
         for (k, v) in [
             ("server_version", "16.0"),
             ("server_encoding", "UTF8"),
@@ -484,7 +818,7 @@ impl Conn {
             ("integer_datetimes", "on"),
             ("standard_conforming_strings", "on"),
             ("IntervalStyle", "postgres"),
-            ("is_superuser", "on"),
+            ("is_superuser", if su { "on" } else { "off" }),
             ("application_name", ""),
         ] {
             let mut b = Vec::new();
@@ -493,10 +827,101 @@ impl Conn {
             self.send(b'S', &b)?;
         }
         let mut k = Vec::new();
-        k.extend_from_slice(&(self.id as i32).to_be_bytes());
+        k.extend_from_slice(&(self.sess.id as i32).to_be_bytes());
         k.extend_from_slice(&0i32.to_be_bytes());
         self.send(b'K', &k)?;
         self.ready()?;
+        Ok(true)
+    }
+
+    fn send_fatal(&mut self, code: &str, msg: &str) -> io::Result<()> {
+        let mut b = Vec::new();
+        for (k, v) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', msg)] {
+            b.push(k);
+            put_cstr(&mut b, v);
+        }
+        b.push(0);
+        self.send(b'E', &b)?;
+        self.writer.flush()
+    }
+
+    /// Autentikasi SCRAM-SHA-256 (RFC 5802 / RFC 7677), sama seperti PostgreSQL 10+.
+    fn auth_scram(&mut self, _user: &str, creds: Option<crate::auth::Credentials>) -> io::Result<bool> {
+        use crate::auth::*;
+        // user tidak dikenal: tetap jalankan protokol dengan kredensial palsu
+        // agar penyerang tidak bisa menebak user mana yang ada.
+        let known = creds.is_some();
+        let creds = creds.unwrap_or_else(|| Credentials::with_salt(&hex(&random_bytes(16)), random_bytes(16), SCRAM_ITERATIONS));
+        let mut b = Vec::new();
+        b.extend_from_slice(&10i32.to_be_bytes());
+        put_cstr(&mut b, "SCRAM-SHA-256");
+        b.push(0);
+        self.send(b'R', &b)?;
+        self.writer.flush()?;
+        // SASLInitialResponse
+        let (tag, body) = self.read_msg()?;
+        if tag != b'p' {
+            return Ok(false);
+        }
+        let mut bd = Body::new(&body);
+        let mech = bd.cstr().unwrap_or_default();
+        let n = bd.i32().unwrap_or(-1);
+        if mech != "SCRAM-SHA-256" || n < 0 {
+            return Ok(false);
+        }
+        let Ok(first) = bd.bytes(n as usize) else { return Ok(false) };
+        let first = String::from_utf8_lossy(first).into_owned();
+        // gs2-header: "n,," atau "y,," (tanpa channel binding)
+        let Some(bare_start) = first.match_indices(',').nth(1).map(|(i, _)| i + 1) else { return Ok(false) };
+        let gs2 = &first[..bare_start];
+        if !(gs2.starts_with("n,") || gs2.starts_with("y,")) {
+            return Ok(false);
+        }
+        let bare = &first[bare_start..];
+        let Some(cnonce) = bare.split(',').find_map(|p| p.strip_prefix("r=")) else { return Ok(false) };
+        if cnonce.is_empty() || cnonce.len() > 256 {
+            return Ok(false);
+        }
+        let snonce = b64_encode(&random_bytes(18));
+        let nonce = format!("{}{}", cnonce, snonce);
+        let server_first = format!("r={},s={},i={}", nonce, b64_encode(&creds.salt), creds.iterations);
+        let mut b = Vec::new();
+        b.extend_from_slice(&11i32.to_be_bytes());
+        b.extend_from_slice(server_first.as_bytes());
+        self.send(b'R', &b)?;
+        self.writer.flush()?;
+        // SASLResponse (client-final-message)
+        let (tag, body) = self.read_msg()?;
+        if tag != b'p' {
+            return Ok(false);
+        }
+        let fin = String::from_utf8_lossy(&body).into_owned();
+        let Some(pidx) = fin.rfind(",p=") else { return Ok(false) };
+        let without_proof = &fin[..pidx];
+        let proof = b64_decode(&fin[pidx + 3..]).unwrap_or_default();
+        let mut cb_ok = false;
+        let mut nonce_ok = false;
+        for part in without_proof.split(',') {
+            if let Some(c) = part.strip_prefix("c=") {
+                cb_ok = b64_decode(c).map_or(false, |v| v == gs2.as_bytes());
+            } else if let Some(r) = part.strip_prefix("r=") {
+                nonce_ok = r == nonce;
+            }
+        }
+        if !cb_ok || !nonce_ok || proof.len() != 32 {
+            return Ok(false);
+        }
+        let auth_message = format!("{},{},{}", bare, server_first, without_proof);
+        let client_sig = hmac_sha256(&creds.stored_key, auth_message.as_bytes());
+        let client_key: Vec<u8> = proof.iter().zip(client_sig.iter()).map(|(a, b)| a ^ b).collect();
+        if !known || !ct_eq(&sha256(&client_key), &creds.stored_key) {
+            return Ok(false);
+        }
+        let server_sig = hmac_sha256(&creds.server_key, auth_message.as_bytes());
+        let mut b = Vec::new();
+        b.extend_from_slice(&12i32.to_be_bytes());
+        b.extend_from_slice(format!("v={}", b64_encode(&server_sig)).as_bytes());
+        self.send(b'R', &b)?;
         Ok(true)
     }
 
@@ -545,81 +970,17 @@ impl Conn {
         }
     }
 
-    /// Jalankan satu statement dengan aturan kunci/transaksi yang tepat.
     fn run_stmt(&mut self, stmt: &Statement) -> Result<QueryResult, DbError> {
-        let sh = self.shared.clone();
-        match stmt {
-            Statement::Deallocate(name) => {
-                match name {
-                    Some(n) => {
-                        self.statements.remove(n);
-                    }
-                    None => self.statements.clear(),
+        if let Statement::Deallocate(name) = stmt {
+            match name {
+                Some(n) => {
+                    self.statements.remove(n);
                 }
-                Ok(QueryResult {
-                    columns: None,
-                    rows: vec![],
-                    tag: "DEALLOCATE".into(),
-                })
+                None => self.statements.clear(),
             }
-            Statement::Begin => {
-                if !self.in_txn {
-                    self.tx = sh.new_tx();
-                    self.in_txn = true;
-                    self.txn_failed = false;
-                }
-                let r = sh.write().begin(self.tx);
-                Ok(r)
-            }
-            Statement::Commit | Statement::Rollback => {
-                let r = sh.exec_write(stmt, self.tx);
-                if self.in_txn {
-                    self.in_txn = false;
-                    self.txn_failed = false;
-                    self.tx = sh.new_tx();
-                    sh.notify();
-                }
-                r
-            }
-            s if s.is_read_only() => {
-                let r = {
-                    let db = sh.read();
-                    if self.in_txn && db.transaction_failed(self.tx) {
-                        Err(DbError::new(
-                            "25P02",
-                            "transaksi sudah gagal, perintah diabaikan sampai ROLLBACK",
-                        ))
-                    } else {
-                        db.execute_read(s, self.tx)
-                    }
-                };
-                if r.is_err() && self.in_txn {
-                    sh.write().mark_failed(self.tx);
-                    self.txn_failed = true;
-                }
-                r
-            }
-            s => loop {
-                let r = sh.exec_write(s, self.tx);
-                match r {
-                    Err(e) if e.wait_for.is_some() => {
-                        if let Err(d) = sh.wait_for(self.tx, e.wait_for.unwrap()) {
-                            if self.in_txn {
-                                sh.write().mark_failed(self.tx);
-                                self.txn_failed = true;
-                            }
-                            return Err(d);
-                        }
-                    }
-                    r => {
-                        if r.is_err() && self.in_txn {
-                            self.txn_failed = true;
-                        }
-                        return r;
-                    }
-                }
-            },
+            return Ok(QueryResult { columns: None, rows: vec![], tag: "DEALLOCATE".into() });
         }
+        self.sess.run_stmt(stmt)
     }
 
     fn send_rows(&mut self, r: &QueryResult, formats: &[i16]) -> io::Result<()> {
@@ -644,8 +1005,8 @@ impl Conn {
     }
 
     fn log(&self, kind: &str, sql: &str) {
-        if self.shared.log_queries.load(Ordering::Relaxed) {
-            eprintln!("[koneksi {}] {}: {}", self.id, kind, sql.trim());
+        if self.sess.shared.log_queries.load(Ordering::Relaxed) {
+            eprintln!("[koneksi {}] {}: {}", self.sess.id, kind, mask_secrets(sql.trim()));
         }
     }
 
@@ -709,7 +1070,7 @@ impl Conn {
         let stmt = stmts.pop();
         let count = stmt.as_ref().map_or(0, |s| s.max_param()).max(oids.len());
         let mut types = match &stmt {
-            Some(s) => self.shared.read().infer_param_types(s, count),
+            Some(s) => self.sess.shared.read().infer_param_types(s, count),
             None => vec![DataType::Text; count],
         };
         for (i, oid) in oids.iter().enumerate() {
@@ -805,7 +1166,7 @@ impl Conn {
             (p.stmt.clone(), p.result_formats.clone())
         };
         let cols = match &stmt {
-            Some(s) => self.shared.read().describe(s)?,
+            Some(s) => self.sess.shared.read().describe(s)?,
             None => None,
         };
         Ok(match cols {
