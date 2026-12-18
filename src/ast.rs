@@ -261,6 +261,46 @@ pub fn is_aggregate_name(name: &str) -> bool {
     )
 }
 
+/// Aksi FOREIGN KEY saat baris induk dihapus/diubah.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FkAction {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl FkAction {
+    pub fn sql(self) -> &'static str {
+        match self {
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::Cascade => "CASCADE",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+        }
+    }
+}
+
+/// [ON DELETE, ON UPDATE]
+pub type FkActions = [FkAction; 2];
+
+/// Teks " ON DELETE x ON UPDATE y" (hanya yang bukan NO ACTION).
+pub fn fk_actions_sql(a: &FkActions) -> String {
+    let mut s = String::new();
+    if a[0] != FkAction::NoAction {
+        s.push_str(" ON DELETE ");
+        s.push_str(a[0].sql());
+    }
+    if a[1] != FkAction::NoAction {
+        s.push_str(" ON UPDATE ");
+        s.push_str(a[1].sql());
+    }
+    s
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
@@ -273,6 +313,7 @@ pub struct ColumnDef {
     pub check: Option<Expr>,
     /// FOREIGN KEY: (tabel induk, kolom induk; None = primary key induk)
     pub references: Option<(String, Option<String>)>,
+    pub fk_actions: FkActions,
 }
 
 impl ColumnDef {
@@ -287,6 +328,7 @@ impl ColumnDef {
             default: None,
             check: None,
             references: None,
+            fk_actions: Default::default(),
         }
     }
 }
@@ -316,6 +358,7 @@ impl fmt::Display for ColumnDef {
             if let Some(col) = col {
                 write!(f, " ({})", quote_ident(col))?;
             }
+            write!(f, "{}", fk_actions_sql(&c.fk_actions))?;
         }
         Ok(())
     }
@@ -332,7 +375,7 @@ pub enum AlterAction {
     AlterType(String, DataType),
     AddCheck(Option<String>, Expr),
     AddUnique(Option<String>, Vec<String>),
-    AddForeignKey(String, String, Option<String>),
+    AddForeignKey(String, String, Option<String>, FkActions),
     DropConstraint(String, bool),
 }
 
@@ -1033,12 +1076,12 @@ impl fmt::Display for Statement {
                             None => write!(f, "ADD UNIQUE ({})", c),
                         }
                     }
-                    AlterAction::AddForeignKey(c, t, pc) => {
+                    AlterAction::AddForeignKey(c, t, pc, acts) => {
                         write!(f, "ADD FOREIGN KEY ({}) REFERENCES {}", quote_ident(c), quote_ident(t))?;
                         if let Some(pc) = pc {
                             write!(f, " ({})", quote_ident(pc))?;
                         }
-                        Ok(())
+                        write!(f, "{}", fk_actions_sql(acts))
                     }
                     AlterAction::DropConstraint(n, _) => {
                         write!(f, "DROP CONSTRAINT {}", quote_ident(n))

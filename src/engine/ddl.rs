@@ -147,6 +147,34 @@ impl Table {
         Ok(found)
     }
 
+    /// Slot yang terlihat oleh `tx` dengan nilai `v` di kolom `col` (pakai index bila ada).
+    pub(super) fn eq_slots(&self, tx: TxId, col: usize, v: &Value) -> Result<Vec<usize>, DbError> {
+        let k = v.key();
+        let cand: Vec<usize> = if self.pk == Some(col) {
+            self.pk_index.get(&k).copied().into_iter().collect()
+        } else if let Some(idx) = self.indexes.iter().find(|i| i.single(col)) {
+            idx.set.range((k.clone(), 0)..=(k.clone(), usize::MAX)).map(|(_, s)| *s).collect()
+        } else {
+            (0..self.rows.len()).collect()
+        };
+        let has = |r: Option<&[Value]>| matches!(r, Some(r) if r[col].key() == k);
+        let mut out = Vec::new();
+        for s in cand {
+            let vis = has(self.visible(s, tx));
+            if vis || has(self.rows[s].as_deref()) {
+                if let Some(o) = self.conflict(s, tx) {
+                    return Err(DbError::wait(o));
+                }
+            }
+            if vis {
+                out.push(s);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
     /// Cari baris yang bentrok (PRIMARY KEY / UNIQUE) untuk ON CONFLICT.
     pub(super) fn find_conflict(
         &self,
@@ -341,12 +369,17 @@ impl Database {
         old_rows: &[&[Value]],
         skip: &HashSet<usize>,
         changed: Option<&[usize]>,
+        which: usize,
     ) -> Result<(), DbError> {
         let others = self.tables.values().filter(|c| c.name != t.name);
         for child in others.chain(std::iter::once(t)) {
             let self_ref = std::ptr::eq(child, t);
             for (ci, pt, pc) in child.fk_columns() {
                 if *pt != t.name {
+                    continue;
+                }
+                // CASCADE / SET NULL / SET DEFAULT ditangani fk_cascade setelah perubahan
+                if !matches!(child.columns[ci].fk_actions[which], FkAction::NoAction | FkAction::Restrict) {
                     continue;
                 }
                 let Some(pci) = t.col_index(pc) else { continue };
@@ -370,6 +403,107 @@ impl Database {
                     if referenced {
                         return Err(fk_parent_err(child, ci, v));
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Jalankan aksi FOREIGN KEY (CASCADE / SET NULL / SET DEFAULT) pada tabel anak
+    /// setelah baris induk di `t` dihapus (`which` = 0) atau diubah (`which` = 1).
+    /// `pairs`: (baris lama, baris baru; None untuk DELETE).
+    pub(super) fn fk_cascade(
+        &mut self,
+        tx: TxId,
+        t: &mut Table,
+        pairs: &[(Vec<Value>, Option<Vec<Value>>)],
+        which: usize,
+        changed: Option<&[usize]>,
+    ) -> Result<(), DbError> {
+        // rencana: (tabel anak, kolom anak, kolom induk, aksi)
+        let mut plan: Vec<(String, usize, usize, FkAction)> = Vec::new();
+        for child in self.tables.values().chain(std::iter::once(&*t)) {
+            for (ci, pt, pc) in child.fk_columns() {
+                if *pt != t.name {
+                    continue;
+                }
+                let act = child.columns[ci].fk_actions[which];
+                if matches!(act, FkAction::NoAction | FkAction::Restrict) {
+                    continue;
+                }
+                let Some(pci) = t.col_index(pc) else { continue };
+                if !changed.map_or(true, |ch| ch.contains(&pci)) {
+                    continue;
+                }
+                plan.push((child.name.clone(), ci, pci, act));
+            }
+        }
+        for (cname, ci, pci, act) in plan {
+            let self_ref = cname == t.name;
+            let child: &Table = if self_ref { t } else { &self.tables[&cname] };
+            let cdt = child.columns[ci].dtype;
+            let default = if act == FkAction::SetDefault {
+                Some(default_value(&child.columns[ci])?)
+            } else {
+                None
+            };
+            let mut del: Vec<usize> = Vec::new();
+            let mut upd: Vec<(usize, Vec<Value>)> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
+            for (old, new) in pairs {
+                let ov = &old[pci];
+                if ov.is_null() {
+                    continue;
+                }
+                if let Some(n) = new {
+                    if n[pci].key() == ov.key() {
+                        continue;
+                    }
+                }
+                let v = coerce(ov.clone(), cdt).unwrap_or_else(|_| ov.clone());
+                for s in child.eq_slots(tx, ci, &v)? {
+                    if !seen.insert(s) {
+                        continue;
+                    }
+                    let Some(row) = child.visible(s, tx) else { continue };
+                    let nv = match (act, new) {
+                        (FkAction::Cascade, None) => {
+                            del.push(s);
+                            continue;
+                        }
+                        (FkAction::Cascade, Some(n)) => coerce(n[pci].clone(), cdt).map_err(data_err)?,
+                        (FkAction::SetNull, _) => Value::Null,
+                        _ => default.clone().unwrap_or(Value::Null),
+                    };
+                    let mut r = row.to_vec();
+                    r[ci] = nv;
+                    upd.push((s, r));
+                }
+            }
+            // SET DEFAULT: nilai default harus ada di induk
+            if let Some(d) = &default {
+                if !d.is_null() && !upd.is_empty() {
+                    let dv = coerce(d.clone(), t.columns[pci].dtype).unwrap_or_else(|_| d.clone());
+                    if !t.key_exists(tx, pci, &dv)? {
+                        return Err(DbError::new(
+                            "23503",
+                            format!("FOREIGN KEY dilanggar: nilai default {} tidak ada di {}", d, t.name),
+                        ));
+                    }
+                }
+            }
+            if !del.is_empty() {
+                if self_ref {
+                    self.apply_delete(tx, t, del, &[])?;
+                } else {
+                    self.with_table(&cname, |db, ct| db.apply_delete(tx, ct, del, &[]))?;
+                }
+            }
+            if !upd.is_empty() {
+                if self_ref {
+                    self.apply_update(tx, t, upd, &[ci], &[], true)?;
+                } else {
+                    self.with_table(&cname, |db, ct| db.apply_update(tx, ct, upd, &[ci], &[], true))?;
                 }
             }
         }
@@ -418,6 +552,7 @@ impl Database {
                 auto_increment: c.auto_increment,
                 default: c.default.clone(),
                 references: None,
+                fk_actions: Default::default(),
             });
         }
         let id = self.next_table_id;
@@ -468,7 +603,7 @@ impl Database {
         for c in columns {
             if let Some((pt, pc)) = &c.references {
                 let ci = t.col_index(&c.name).unwrap();
-                self.add_foreign_key(&mut t, ci, pt, pc.as_deref())?;
+                self.add_foreign_key(&mut t, ci, pt, pc.as_deref(), c.fk_actions)?;
             }
         }
         self.next_table_id += 1;
@@ -484,7 +619,14 @@ impl Database {
         ci: usize,
         pt: &str,
         pc: Option<&str>,
+        acts: FkActions,
     ) -> Result<(), DbError> {
+        if acts.contains(&FkAction::SetNull) && t.columns[ci].not_null {
+            return Err(DbError::new(
+                "42P16",
+                format!("ON DELETE/UPDATE SET NULL tidak bisa untuk kolom NOT NULL \"{}\"", t.columns[ci].name),
+            ));
+        }
         let parent = if pt == t.name { &*t } else { self.tables.get(pt).ok_or_else(|| no_table(pt))? };
         let pci = match pc {
             Some(pc) => parent.col_index(pc).ok_or_else(|| col_err(pc))?,
@@ -514,6 +656,7 @@ impl Database {
             ));
         }
         t.columns[ci].references = Some((pt.to_string(), pname));
+        t.columns[ci].fk_actions = acts;
         if t.pk != Some(ci) && !t.indexes.iter().any(|i| i.single(ci)) {
             let mut idx = Index::new(format!("{}_{}_fkey_idx", t.name, t.columns[ci].name), vec![ci], false, false);
             for (s, r) in t.rows.iter().enumerate() {
@@ -619,6 +762,7 @@ impl Database {
                     auto_increment: def.auto_increment,
                     default: def.default.clone(),
                     references: None,
+                fk_actions: Default::default(),
                 };
                 let dv = default_value(&col)?;
                 if col.not_null && dv.is_null() && !col.auto_increment && t.live > 0 {
@@ -663,7 +807,7 @@ impl Database {
                     self.add_unique_index(tx, t, None, std::slice::from_ref(&def.name))?;
                 }
                 if let Some((pt, pc)) = &def.references {
-                    self.add_foreign_key(t, ci, pt, pc.as_deref())?;
+                    self.add_foreign_key(t, ci, pt, pc.as_deref(), def.fk_actions)?;
                     self.validate_fk_rows(tx, t, ci)?;
                 }
             }
@@ -808,9 +952,9 @@ impl Database {
             AlterAction::AddUnique(name, c) => {
                 self.add_unique_index(tx, t, name.clone(), c)?;
             }
-            AlterAction::AddForeignKey(c, pt, pc) => {
+            AlterAction::AddForeignKey(c, pt, pc, acts) => {
                 let ci = t.col_index(c).ok_or_else(|| col_err(c))?;
-                self.add_foreign_key(t, ci, pt, pc.as_deref())?;
+                self.add_foreign_key(t, ci, pt, pc.as_deref(), *acts)?;
                 self.validate_fk_rows(tx, t, ci)?;
             }
             AlterAction::DropConstraint(name, if_exists) => {

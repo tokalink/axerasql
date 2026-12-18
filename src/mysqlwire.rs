@@ -1611,6 +1611,10 @@ fn build_info_schema(m: &mut Database, db: &Database, schema: &str) {
                 krows.push(vec![t("def"), s(), t(&cname), t("def"), s(), t(&tb.name), t(&c.name), Value::Int(1), Value::Int(1), s(), t(pt), t(pc)]);
                 tcrows.push(vec![t("def"), s(), t(&cname), s(), t(&tb.name), t("FOREIGN KEY"), t("YES")]);
                 rcrows.push(vec![t("def"), s(), t(&cname), t("def"), s(), t("PRIMARY"), t("NONE"), t("RESTRICT"), t("RESTRICT"), t(&tb.name), t(pt)]);
+                if let Some(r) = rcrows.last_mut() {
+                    r[7] = t(c.fk_actions[1].sql());
+                    r[8] = t(c.fk_actions[0].sql());
+                }
             }
         }
         for (name, cols, unique, primary) in idx {
@@ -2106,8 +2110,8 @@ fn mysql_ddl(t: &crate::engine::Table) -> String {
     for c in &t.columns {
         if let Some((pt, pc)) = &c.references {
             lines.push(format!(
-                "  CONSTRAINT `{}_{}_fkey` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`)",
-                t.name, c.name, c.name, pt, pc
+                "  CONSTRAINT `{}_{}_fkey` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`){}",
+                t.name, c.name, c.name, pt, pc, crate::ast::fk_actions_sql(&c.fk_actions)
             ));
         }
     }

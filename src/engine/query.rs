@@ -51,6 +51,7 @@ fn result_to_table(name: &str, r: QueryResult) -> Table {
             auto_increment: false,
             default: None,
             references: None,
+                fk_actions: Default::default(),
         })
         .collect();
     let mut t = Table::new(0, name.to_string(), cols);
@@ -1171,6 +1172,7 @@ impl Database {
                 auto_increment: false,
                 default: None,
                 references: None,
+                fk_actions: Default::default(),
             })
             .collect();
         let wins = std::mem::take(&mut lf.wins);

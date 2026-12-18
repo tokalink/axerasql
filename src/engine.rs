@@ -108,6 +108,8 @@ pub struct Column {
     pub default: Option<Expr>,
     /// FOREIGN KEY: (tabel induk, kolom induk).
     pub references: Option<(String, String)>,
+    /// Aksi FOREIGN KEY [ON DELETE, ON UPDATE]
+    pub fk_actions: FkActions,
 }
 
 impl Column {
@@ -122,6 +124,7 @@ impl Column {
             default: self.default.clone(),
             check: None,
             references: self.references.clone().map(|(t, c)| (t, Some(c))),
+            fk_actions: self.fk_actions,
         }
     }
 }
@@ -1667,16 +1670,35 @@ impl Database {
             slots.push(s);
             Ok(true)
         })?;
-        if self.is_referenced(t) {
+        self.apply_delete(tx, t, slots, returning)
+    }
+
+    /// Hapus slot-slot tertentu (dipakai DELETE dan ON DELETE CASCADE).
+    fn apply_delete(
+        &mut self,
+        tx: TxId,
+        t: &mut Table,
+        mut slots: Vec<usize>,
+        returning: &[SelectItem],
+    ) -> Result<QueryResult, DbError> {
+        // slot yang sudah tidak terlihat (mis. sudah terhapus lewat cascade lain) dilewati
+        slots.retain(|s| t.visible(*s, tx).is_some());
+        let referenced = self.is_referenced(t);
+        if referenced {
             let skip: HashSet<usize> = slots.iter().copied().collect();
             let old: Vec<&[Value]> = slots.iter().filter_map(|s| t.rows[*s].as_deref()).collect();
-            self.fk_check_parent(tx, t, &old, &skip, None)?;
+            self.fk_check_parent(tx, t, &old, &skip, None, 0)?;
         }
         let mut result = QueryResult::command(format!("DELETE {}", slots.len()));
         if !returning.is_empty() {
             let old: Vec<&[Value]> = slots.iter().filter_map(|s| t.rows[*s].as_deref()).collect();
             returning_rows(&mut result, returning, &t.columns, &old)?;
         }
+        let old_rows: Vec<(Vec<Value>, Option<Vec<Value>>)> = if referenced {
+            slots.iter().filter_map(|s| t.rows[*s].clone()).map(|r| (r, None)).collect()
+        } else {
+            Vec::new()
+        };
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for &s in &slots {
             if !txn.savepoints.is_empty() {
@@ -1685,6 +1707,9 @@ impl Database {
             if t.tx_delete(tx, s) {
                 txn.touched.push((t.id, s));
             }
+        }
+        if !old_rows.is_empty() {
+            self.fk_cascade(tx, t, &old_rows, 0, None)?;
         }
         Ok(result)
     }
@@ -1917,8 +1942,23 @@ impl Database {
                 Ok(true)
             })?;
         }
+        let changed: Vec<usize> = assigns.iter().map(|(c, _)| *c).collect();
+        self.apply_update(tx, t, changes, &changed, returning, false)
+    }
+
+    /// Terapkan versi baru baris-baris tertentu (UPDATE dan ON UPDATE CASCADE / SET NULL).
+    /// `cascade`: perubahan berasal dari aksi FOREIGN KEY (nilai induk sudah pasti valid).
+    fn apply_update(
+        &mut self,
+        tx: TxId,
+        t: &mut Table,
+        changes: Vec<(usize, Vec<Value>)>,
+        changed: &[usize],
+        returning: &[SelectItem],
+        cascade: bool,
+    ) -> Result<QueryResult, DbError> {
         if let Some(pk) = t.pk {
-            if assigns.iter().any(|(ci, _)| *ci == pk) {
+            if changed.contains(&pk) {
                 let updated: HashSet<usize> = changes.iter().map(|(s, _)| *s).collect();
                 let mut seen = HashSet::new();
                 for (_, new) in &changes {
@@ -1945,15 +1985,15 @@ impl Database {
                 }
             }
         }
-        let changed: Vec<usize> = assigns.iter().map(|(c, _)| *c).collect();
-        if t.has_unique() || t.has_fk() || self.is_referenced(t) {
+        let referenced = self.is_referenced(t);
+        if t.has_unique() || t.has_fk() || referenced {
             let skip: HashSet<usize> = changes.iter().map(|(s, _)| *s).collect();
             let refs: Vec<&[Value]> = changes.iter().map(|(_, r)| &r[..]).collect();
-            t.unique_check(tx, &refs, &skip, Some(&changed))?;
-            if t.has_fk() {
-                self.fk_check_child(tx, t, &refs, Some(&changed))?;
+            t.unique_check(tx, &refs, &skip, Some(changed))?;
+            if t.has_fk() && !cascade {
+                self.fk_check_child(tx, t, &refs, Some(changed))?;
             }
-            if self.is_referenced(t) {
+            if referenced {
                 // hanya baris yang nilai kolom rujukannya benar-benar berubah
                 let old: Vec<&[Value]> = changes
                     .iter()
@@ -1963,7 +2003,7 @@ impl Database {
                     })
                     .collect();
                 if !old.is_empty() {
-                    self.fk_check_parent(tx, t, &old, &skip, Some(&changed))?;
+                    self.fk_check_parent(tx, t, &old, &skip, Some(changed), 1)?;
                 }
             }
         }
@@ -1972,6 +2012,21 @@ impl Database {
             let rows: Vec<&[Value]> = changes.iter().map(|(_, r)| &r[..]).collect();
             returning_rows(&mut result, returning, &t.columns, &rows)?;
         }
+        // pasangan (lama, baru) yang nilai kolom rujukannya berubah, untuk ON UPDATE CASCADE
+        let pairs: Vec<(Vec<Value>, Option<Vec<Value>>)> = if referenced {
+            changes
+                .iter()
+                .filter_map(|(s, new)| {
+                    let o = t.rows[*s].as_deref()?;
+                    changed
+                        .iter()
+                        .any(|c| o[*c].key() != new[*c].key())
+                        .then(|| (o.to_vec(), Some(new.clone())))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for (slot, new) in changes {
             if !txn.savepoints.is_empty() {
@@ -1980,6 +2035,9 @@ impl Database {
             if t.tx_update(tx, slot, new) {
                 txn.touched.push((t.id, slot));
             }
+        }
+        if !pairs.is_empty() {
+            self.fk_cascade(tx, t, &pairs, 1, Some(changed))?;
         }
         Ok(result)
     }
@@ -2371,7 +2429,7 @@ impl Database {
                         if let Some((pt, pc)) = d.references.take() {
                             fks.push(Statement::AlterTable {
                                 table: t.name.clone(),
-                                action: AlterAction::AddForeignKey(c.name.clone(), pt, pc),
+                                action: AlterAction::AddForeignKey(c.name.clone(), pt, pc, c.fk_actions),
                             });
                         }
                         d
@@ -3175,6 +3233,59 @@ mod tests {
         db.run_sql("INSERT INTO saldo VALUES (1,100,'2024-01',1)").unwrap();
         db.run_sql("ROLLBACK").unwrap();
         assert_eq!(qt(&mut db, "SELECT sum(nilai) FROM saldo WHERE cabang = 1 AND akun = 100"), vec![vec!["129.00"]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fk_actions() {
+        let dir = std::env::temp_dir().join(format!("axfk{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut db = Database::open(&dir, false).unwrap();
+            db.run_sql("CREATE TABLE nasabah (id INT PRIMARY KEY, kode TEXT UNIQUE)").unwrap();
+            db.run_sql("CREATE TABLE rekening (no INT PRIMARY KEY, nasabah_id INT REFERENCES nasabah(id) ON DELETE CASCADE ON UPDATE CASCADE)").unwrap();
+            db.run_sql("CREATE TABLE mutasi (id INT PRIMARY KEY, rek INT, catatan TEXT, FOREIGN KEY (rek) REFERENCES rekening(no) ON DELETE CASCADE)").unwrap();
+            db.run_sql("CREATE TABLE kartu (id INT PRIMARY KEY, kode_nasabah TEXT REFERENCES nasabah(kode) ON DELETE SET NULL ON UPDATE SET NULL)").unwrap();
+            db.run_sql("CREATE TABLE pinjaman (id INT PRIMARY KEY, nasabah_id INT REFERENCES nasabah(id))").unwrap();
+            db.run_sql("INSERT INTO nasabah VALUES (1,'A'),(2,'B'),(3,'C')").unwrap();
+            db.run_sql("INSERT INTO rekening VALUES (10,1),(11,1),(20,2)").unwrap();
+            db.run_sql("INSERT INTO mutasi VALUES (100,10,'x'),(101,11,'y'),(102,20,'z')").unwrap();
+            db.run_sql("INSERT INTO kartu VALUES (1,'A'),(2,'B')").unwrap();
+            db.run_sql("INSERT INTO pinjaman VALUES (1,3)").unwrap();
+            // NO ACTION tetap menolak
+            assert_eq!(db.run_sql("DELETE FROM nasabah WHERE id = 3").unwrap_err().code, "23503");
+            // CASCADE berantai: nasabah -> rekening -> mutasi; SET NULL di kartu
+            db.run_sql("DELETE FROM nasabah WHERE id = 1").unwrap();
+        }
+        let mut db = Database::open(&dir, false).unwrap();
+        assert_eq!(qt(&mut db, "SELECT no FROM rekening ORDER BY no"), vec![vec!["20"]]);
+        assert_eq!(qt(&mut db, "SELECT id FROM mutasi ORDER BY id"), vec![vec!["102"]]);
+        assert_eq!(qt(&mut db, "SELECT id, kode_nasabah FROM kartu ORDER BY id"), vec![vec!["1", "NULL"], vec!["2", "B"]]);
+        // ON UPDATE CASCADE dan SET NULL
+        db.run_sql("UPDATE nasabah SET id = 22, kode = 'BB' WHERE id = 2").unwrap();
+        assert_eq!(qt(&mut db, "SELECT no, nasabah_id FROM rekening"), vec![vec!["20", "22"]]);
+        assert_eq!(qt(&mut db, "SELECT kode_nasabah FROM kartu WHERE id = 2"), vec![vec!["NULL"]]);
+        // rollback mengembalikan semua efek cascade
+        db.run_sql("BEGIN").unwrap();
+        db.run_sql("DELETE FROM nasabah WHERE id = 22").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM mutasi"), vec![vec!["0"]]);
+        db.run_sql("ROLLBACK").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM mutasi"), vec![vec!["1"]]);
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM rekening"), vec![vec!["1"]]);
+        // self-reference: pohon akun dihapus berantai
+        db.run_sql("CREATE TABLE akun (id INT PRIMARY KEY, induk INT REFERENCES akun(id) ON DELETE CASCADE)").unwrap();
+        db.run_sql("INSERT INTO akun VALUES (1,NULL),(2,1),(3,2),(4,3),(5,NULL)").unwrap();
+        db.run_sql("DELETE FROM akun WHERE id = 1").unwrap();
+        assert_eq!(qt(&mut db, "SELECT id FROM akun"), vec![vec!["5"]]);
+        // SET NULL pada kolom NOT NULL ditolak saat DDL
+        assert!(db.run_sql("CREATE TABLE z (a INT NOT NULL REFERENCES akun(id) ON DELETE SET NULL)").is_err());
+        // DDL tersimpan lewat checkpoint
+        db.run_sql("CHECKPOINT").unwrap();
+        drop(db);
+        let mut db = Database::open(&dir, false).unwrap();
+        assert!(db.table("rekening").unwrap().ddl().contains("ON DELETE CASCADE ON UPDATE CASCADE"));
+        db.run_sql("DELETE FROM nasabah WHERE id = 22").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM mutasi"), vec![vec!["0"]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

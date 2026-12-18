@@ -558,8 +558,10 @@ impl Parser {
                         let n = cname.unwrap_or_else(|| format!("{}_check{}", name, checks.len() + 1));
                         checks.push((n, e));
                     }
-                    TableConstraint::ForeignKey(col, t, pc) => {
-                        find_col(&mut columns, &col)?.references = Some((t, pc))
+                    TableConstraint::ForeignKey(col, t, pc, acts) => {
+                        let c = find_col(&mut columns, &col)?;
+                        c.references = Some((t, pc));
+                        c.fk_actions = acts;
                     }
                     TableConstraint::Index(n, cols) => {
                         for c in &cols {
@@ -637,7 +639,7 @@ impl Parser {
                 } else {
                     None
                 };
-                self.skip_fk_actions()?;
+                col.fk_actions = self.parse_fk_actions()?;
                 col.references = Some((t, pc));
             } else if self.eat_kw("auto_increment") || self.eat_kw("autoincrement") {
                 col.auto_increment = true;
@@ -670,7 +672,8 @@ impl Parser {
     }
 
     /// ON DELETE/UPDATE {RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT}
-    fn skip_fk_actions(&mut self) -> Result<(), String> {
+    fn parse_fk_actions(&mut self) -> Result<FkActions, String> {
+        let mut acts: FkActions = Default::default();
         while self.is_kw("on") || self.is_kw("match") || self.is_kw("deferrable") || self.is_kw("initially") {
             if self.eat_kw("match") || self.eat_kw("initially") {
                 self.next();
@@ -680,17 +683,30 @@ impl Parser {
                 continue;
             }
             self.expect_kw("on")?;
-            if !self.eat_kw("delete") {
+            let i = if self.eat_kw("delete") {
+                0
+            } else {
                 self.expect_kw("update")?;
-            }
-            if self.eat_kw("restrict") {
+                1
+            };
+            acts[i] = if self.eat_kw("restrict") {
+                FkAction::Restrict
             } else if self.eat_kw("no") {
                 self.expect_kw("action")?;
-            } else if self.is_kw("cascade") || self.is_kw("set") {
-                return Err("ON DELETE/UPDATE CASCADE/SET NULL belum didukung (hanya RESTRICT / NO ACTION)".into());
-            }
+                FkAction::NoAction
+            } else if self.eat_kw("cascade") {
+                FkAction::Cascade
+            } else {
+                self.expect_kw("set")?;
+                if self.eat_kw("null") {
+                    FkAction::SetNull
+                } else {
+                    self.expect_kw("default")?;
+                    FkAction::SetDefault
+                }
+            };
         }
-        Ok(())
+        Ok(acts)
     }
 
     fn parse_ident_list(&mut self) -> Result<Vec<String>, String> {
@@ -755,8 +771,8 @@ impl Parser {
             } else {
                 None
             };
-            self.skip_fk_actions()?;
-            return Ok(TableConstraint::ForeignKey(cols[0].clone(), t, pc));
+            let acts = self.parse_fk_actions()?;
+            return Ok(TableConstraint::ForeignKey(cols[0].clone(), t, pc, acts));
         }
         // MySQL: KEY idx (col, ...) / INDEX idx (col, ...) di dalam CREATE TABLE
         if self.eat_kw("key") || self.eat_kw("index") {
@@ -851,7 +867,7 @@ impl Parser {
             TableConstraint::Check(e) => AlterAction::AddCheck(name, e),
             TableConstraint::Unique(kn, c) => AlterAction::AddUnique(name.or(kn), c),
             TableConstraint::PrimaryKey(c) => AlterAction::AddUnique(name, c),
-            TableConstraint::ForeignKey(c, t, pc) => AlterAction::AddForeignKey(c, t, pc),
+            TableConstraint::ForeignKey(c, t, pc, acts) => AlterAction::AddForeignKey(c, t, pc, acts),
             _ => return Err("constraint ini belum didukung di ALTER TABLE".into()),
         })
     }
@@ -1973,7 +1989,7 @@ enum TableConstraint {
     PrimaryKey(Vec<String>),
     Unique(Option<String>, Vec<String>),
     Check(Expr),
-    ForeignKey(String, String, Option<String>),
+    ForeignKey(String, String, Option<String>, FkActions),
     Index(Option<String>, Vec<String>),
 }
 
