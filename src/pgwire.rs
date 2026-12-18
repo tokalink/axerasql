@@ -12,7 +12,7 @@ use crate::wal::Wal;
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ pub struct Shared {
     cv: Condvar,
     password: Option<String>,
     next_id: AtomicU64,
+    /// Tulis setiap query ke stderr (opsi --log-queries).
+    pub log_queries: AtomicBool,
 }
 
 impl Shared {
@@ -47,6 +49,7 @@ impl Shared {
             cv: Condvar::new(),
             password,
             next_id: AtomicU64::new(1),
+            log_queries: AtomicBool::new(false),
         })
     }
 
@@ -600,9 +603,16 @@ impl Conn {
         self.writer.write_all(&buf)
     }
 
+    fn log(&self, kind: &str, sql: &str) {
+        if self.shared.log_queries.load(Ordering::Relaxed) {
+            eprintln!("[koneksi {}] {}: {}", self.id, kind, sql.trim());
+        }
+    }
+
     fn simple_query(&mut self, body: &[u8]) -> io::Result<()> {
         let sql = Body::new(body).cstr().unwrap_or_default();
-        match parse_sql(&sql) {
+        self.log("query", &sql);
+        match compat_parse(&sql) {
             Err(e) => self.send_error(&DbError::new("42601", e))?,
             Ok(stmts) if stmts.is_empty() => self.send(b'I', &[])?,
             Ok(stmts) => {
@@ -648,7 +658,8 @@ impl Conn {
         for _ in 0..n {
             oids.push(b.i32()?);
         }
-        let mut stmts = parse_sql(&sql).map_err(|e| DbError::new("42601", e))?;
+        self.log("prepare", &sql);
+        let mut stmts = compat_parse(&sql).map_err(|e| DbError::new("42601", e))?;
         if stmts.len() > 1 {
             return Err(DbError::new(
                 "42601",
@@ -794,4 +805,127 @@ impl Conn {
         }
         Ok(self.send(b'3', &[]))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Kompatibilitas tool GUI (Navicat, DBeaver, pgAdmin, dll)
+// ---------------------------------------------------------------------------
+
+const CATALOG_MARKERS: &[&str] = &[
+    "pg_catalog",
+    "information_schema",
+    "pg_namespace",
+    "pg_class",
+    "pg_attribute",
+    "pg_type",
+    "pg_database",
+    "pg_roles",
+    "pg_user",
+    "pg_authid",
+    "pg_settings",
+    "pg_proc",
+    "pg_index",
+    "pg_constraint",
+    "pg_description",
+    "pg_tablespace",
+    "pg_stat",
+    "pg_extension",
+    "pg_am",
+    "pg_inherits",
+    "pg_trigger",
+    "pg_tables",
+    "pg_views",
+    "pg_sequence",
+    "pg_collation",
+    "pg_language",
+    "pg_encoding",
+    "pg_get_",
+    "pg_is_",
+    "has_table_privilege",
+    "has_schema_privilege",
+    "has_database_privilege",
+    "::regclass",
+    "::regtype",
+    "pg_postmaster",
+    "pg_available_extension",
+    "shobj_description",
+    "obj_description",
+    "col_description",
+    "pg_encoding_to_char",
+];
+
+/// Parse SQL; query katalog yang belum didukung dijawab hasil kosong (bukan error).
+pub fn compat_parse(sql: &str) -> Result<Vec<Statement>, String> {
+    let lower = sql.to_lowercase();
+    if CATALOG_MARKERS.iter().any(|m| lower.contains(m)) && lower.trim_start().starts_with("select")
+    {
+        return Ok(vec![Statement::Catalog {
+            sql: sql.to_string(),
+            columns: select_list_names(sql),
+        }]);
+    }
+    parse_sql(sql)
+}
+
+/// Ambil nama kolom output dari daftar SELECT secara longgar (alias atau nama terakhir).
+fn select_list_names(sql: &str) -> Vec<String> {
+    use crate::lexer::Token;
+    let tokens = crate::catalog::lenient_tokens(sql);
+    let start = match tokens
+        .iter()
+        .position(|t| *t == Token::Ident("select".into()))
+    {
+        Some(i) => i + 1,
+        None => return vec!["?column?".into()],
+    };
+    let mut items: Vec<Vec<&Token>> = vec![vec![]];
+    let mut depth = 0i32;
+    for t in &tokens[start..] {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Ident(s) if depth == 0 && s == "from" => break,
+            Token::Comma if depth == 0 => {
+                items.push(vec![]);
+                continue;
+            }
+            _ => {}
+        }
+        items.last_mut().unwrap().push(t);
+    }
+    items
+        .iter()
+        .filter(|it| !it.is_empty())
+        .map(|it| {
+            let it: Vec<&Token> = it
+                .iter()
+                .copied()
+                .filter(|t| **t != Token::Ident("distinct".into()))
+                .collect();
+            let n = it.len();
+            // alias eksplisit atau nama kolom terakhir (a.attname -> attname)
+            if let Some(Token::Ident(s)) | Some(Token::QuotedIdent(s)) = it.last() {
+                let prev = if n >= 2 { Some(it[n - 2]) } else { None };
+                if !matches!(prev, Some(Token::DoubleColon)) {
+                    return s.clone();
+                }
+            }
+            // pemanggilan fungsi tanpa alias: nama kolom = nama fungsi
+            if let Some(p) = it.iter().position(|t| **t == Token::LParen) {
+                if p > 0 {
+                    if let Token::Ident(f) = it[p - 1] {
+                        if f != "select" {
+                            return f.clone();
+                        }
+                    }
+                }
+            }
+            if let Some(Token::Ident(s)) = it.first() {
+                if s == "case" {
+                    return "case".into();
+                }
+            }
+            "?column?".into()
+        })
+        .collect()
 }

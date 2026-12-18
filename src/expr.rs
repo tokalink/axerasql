@@ -374,6 +374,10 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
             .find(|v| !v.is_null())
             .unwrap_or(Value::Null),
         "concat" => Value::Text(vals.iter().filter_map(|v| v.to_text()).collect()),
+        "current_user" | "session_user" | "user" | "current_role" => Value::Text("postgres".into()),
+        "current_database" | "current_catalog" => Value::Text("axerasql".into()),
+        "current_schema" => Value::Text("public".into()),
+        "pg_backend_pid" => Value::Int(std::process::id() as i64),
         "version" => Value::Text(format!(
             "PostgreSQL 16.0 (AxeraSQL {})",
             env!("CARGO_PKG_VERSION")

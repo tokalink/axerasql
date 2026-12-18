@@ -155,6 +155,14 @@ impl Table {
         self.live
     }
 
+    pub fn table_id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn has_any_index(&self) -> bool {
+        self.pk.is_some() || !self.indexes.is_empty()
+    }
+
     fn col_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
@@ -731,6 +739,13 @@ impl Database {
             .map(|t| t.name.clone())
     }
 
+    /// Semua tabel, urut nama (dipakai katalog).
+    pub fn all_tables(&self) -> Vec<&Table> {
+        let mut v: Vec<&Table> = self.tables.values().collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
     pub fn table(&self, name: &str) -> Result<&Table, DbError> {
         self.tables.get(name).ok_or_else(|| no_table(name))
     }
@@ -1111,6 +1126,12 @@ impl Database {
             Statement::Select(s) => self.run_select(s, tx),
             Statement::Set => Ok(QueryResult::command("SET")),
             Statement::Deallocate(_) => Ok(QueryResult::command("DEALLOCATE")),
+            Statement::Show(name) => Ok(QueryResult {
+                columns: Some(vec![(show_column(name), DataType::Text)]),
+                rows: vec![vec![Value::Text(show_value(name).into())]],
+                tag: "SHOW".into(),
+            }),
+            Statement::Catalog { sql, columns } => Ok(crate::catalog::answer(self, sql, columns)),
             Statement::ShowTables => {
                 let mut names: Vec<&String> = self.tables.keys().collect();
                 names.sort();
@@ -1158,6 +1179,13 @@ impl Database {
                 ))
             }
             Statement::ShowTables => Ok(Some(vec![("table_name".into(), DataType::Text)])),
+            Statement::Show(name) => Ok(Some(vec![(show_column(name), DataType::Text)])),
+            Statement::Catalog { columns, .. } => Ok(Some(
+                columns
+                    .iter()
+                    .map(|c| (c.clone(), DataType::Text))
+                    .collect(),
+            )),
             _ => Ok(None),
         }
     }
@@ -1857,6 +1885,37 @@ impl Database {
         }
         wal.rewrite(&records)
             .map_err(|e| DbError::new("58030", format!("checkpoint gagal: {}", e)))
+    }
+}
+
+fn show_column(name: &str) -> String {
+    match name {
+        "transaction isolation level" => "transaction_isolation".into(),
+        n => n.to_string(),
+    }
+}
+
+/// Nilai parameter untuk SHOW (meniru PostgreSQL 16 agar driver & tool GUI cocok).
+fn show_value(name: &str) -> &'static str {
+    match name {
+        "server_version" => "16.0",
+        "server_version_num" => "160000",
+        "search_path" => "\"$user\", public",
+        "transaction isolation level"
+        | "transaction_isolation"
+        | "default_transaction_isolation" => "read committed",
+        "standard_conforming_strings" | "integer_datetimes" | "is_superuser" => "on",
+        "client_encoding" | "server_encoding" => "UTF8",
+        "datestyle" => "ISO, MDY",
+        "timezone" | "log_timezone" => "UTC",
+        "intervalstyle" => "postgres",
+        "max_identifier_length" => "63",
+        "max_connections" => "1000",
+        "lc_collate" | "lc_ctype" | "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C",
+        "default_transaction_read_only" | "transaction_read_only" | "ssl" => "off",
+        "block_size" => "8192",
+        "application_name" => "",
+        _ => "",
     }
 }
 

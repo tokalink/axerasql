@@ -206,6 +206,14 @@ pub enum Statement {
     Rollback,
     Set,
     ShowTables,
+    /// SHOW <parameter>, mis. SHOW search_path
+    Show(String),
+    /// Query katalog (pg_catalog / information_schema) yang belum didukung penuh:
+    /// dijawab dengan hasil kosong berkolom ini agar tool GUI tidak error.
+    Catalog {
+        sql: String,
+        columns: Vec<String>,
+    },
     Checkpoint,
     Deallocate(Option<String>),
 }
@@ -217,6 +225,8 @@ impl Statement {
             Statement::Select(_)
                 | Statement::Set
                 | Statement::ShowTables
+                | Statement::Show(_)
+                | Statement::Catalog { .. }
                 | Statement::Deallocate(_)
         )
     }

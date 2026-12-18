@@ -1,5 +1,6 @@
 //! AxeraSQL — database SQL yang dibangun dari nol.
 pub mod ast;
+pub mod catalog;
 pub mod engine;
 pub mod expr;
 pub mod lexer;

@@ -175,10 +175,23 @@ impl Parser {
             "show" => {
                 self.pos += 1;
                 if self.eat_kw("tables") {
-                    Ok(Statement::ShowTables)
-                } else {
-                    Err("hanya SHOW TABLES yang didukung".into())
+                    return Ok(Statement::ShowTables);
                 }
+                let mut parts = Vec::new();
+                while let Some(t) = self.peek() {
+                    match t {
+                        Token::Ident(s) | Token::QuotedIdent(s) => parts.push(s.to_lowercase()),
+                        Token::Dot => parts.push(".".into()),
+                        Token::Semicolon => break,
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                let name = parts.join(" ").replace(" . ", ".");
+                if name.is_empty() {
+                    return Err("SHOW butuh nama parameter".into());
+                }
+                Ok(Statement::Show(name))
             }
             "checkpoint" => {
                 self.pos += 1;
@@ -218,6 +231,11 @@ impl Parser {
 
     fn parse_create(&mut self) -> Result<Statement, String> {
         self.expect_kw("create")?;
+        if self.is_kw("database") || self.is_kw("schema") {
+            return Err(
+                "AxeraSQL tahap ini baru punya satu database (axerasql) dan schema public; buat tabel langsung di sana".into(),
+            );
+        }
         if self.eat_kw("unique") {
             return Err("UNIQUE INDEX belum didukung (pakai PRIMARY KEY)".into());
         }
@@ -723,6 +741,12 @@ impl Parser {
                 "true" => Ok(Expr::Literal(Value::Bool(true))),
                 "false" => Ok(Expr::Literal(Value::Bool(false))),
                 "null" => Ok(Expr::Literal(Value::Null)),
+                "current_user" | "session_user" | "user" | "current_role" | "current_schema"
+                | "current_catalog"
+                    if self.peek() != Some(&Token::LParen) =>
+                {
+                    Ok(Expr::Function(s, vec![]))
+                }
                 "cast" => {
                     self.expect(&Token::LParen)?;
                     let e = self.parse_expr()?;

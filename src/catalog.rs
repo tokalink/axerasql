@@ -1,0 +1,327 @@
+//! Katalog tiruan PostgreSQL (pg_catalog / information_schema) untuk tool GUI
+//! seperti Navicat, DBeaver, pgAdmin.
+//!
+//! Query katalog dari tool GUI biasanya rumit (JOIN, fungsi sistem). Daripada
+//! menjalankannya apa adanya, AxeraSQL mengenali tabel katalog utama yang
+//! di-query lalu mengisi setiap kolom output berdasarkan NAMA kolomnya
+//! (mis. `relname`, `table_name`, `attname`). Kolom yang tidak dikenal = NULL.
+
+use crate::engine::{Database, QueryResult, Table};
+use crate::lexer::{tokenize, Token};
+use crate::value::{DataType, Value};
+
+pub const DB_NAME: &str = "axerasql";
+const NS_PUBLIC: i64 = 2200;
+const TABLE_OID_BASE: i64 = 16384;
+
+fn type_info(t: DataType) -> (i64, &'static str, &'static str, i64) {
+    // (oid, typname, nama SQL, typlen)
+    match t {
+        DataType::Int => (20, "int8", "bigint", 8),
+        DataType::Float => (701, "float8", "double precision", 8),
+        DataType::Text => (25, "text", "text", -1),
+        DataType::Bool => (16, "bool", "boolean", 1),
+    }
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+/// Tabel katalog utama yang di-query (setelah FROM pertama di level teratas).
+fn main_source(tokens: &[Token]) -> String {
+    let mut depth = 0i32;
+    let mut i = 0;
+    let mut seen_select = false;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Ident(s) if s == "select" && depth == 0 => seen_select = true,
+            Token::Ident(s) if s == "from" && depth == 0 && seen_select => {
+                let mut j = i + 1;
+                let mut name = String::new();
+                while j < tokens.len() {
+                    match &tokens[j] {
+                        Token::Ident(s) | Token::QuotedIdent(s) => {
+                            name = s.to_lowercase();
+                            if matches!(tokens.get(j + 1), Some(Token::Dot)) {
+                                j += 2;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                return name;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+/// Angka-angka (oid) dan string literal di dalam query, dipakai untuk menyaring baris.
+fn literals(tokens: &[Token]) -> (Vec<i64>, Vec<String>) {
+    let mut nums = Vec::new();
+    let mut strs = Vec::new();
+    for t in tokens {
+        match t {
+            Token::Number(n) => {
+                if let Ok(v) = n.parse() {
+                    nums.push(v);
+                }
+            }
+            Token::Str(s) => {
+                if let Ok(v) = s.parse() {
+                    nums.push(v);
+                }
+                strs.push(s.clone())
+            }
+            _ => {}
+        }
+    }
+    (nums, strs)
+}
+
+/// Tokenize yang toleran: operator khusus PostgreSQL (~, !~, @>, dll) diganti spasi.
+pub fn lenient_tokens(sql: &str) -> Vec<Token> {
+    if let Ok(t) = tokenize(sql) {
+        return t;
+    }
+    let cleaned: String = sql
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '~' | '!' | '@' | '#' | '^' | '&' | '?' | '[' | ']' | '{' | '}' | '`' | '\\'
+            ) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    tokenize(&cleaned).unwrap_or_default()
+}
+
+pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
+    let tokens = lenient_tokens(sql);
+    let lower = sql.to_lowercase();
+    let source = main_source(&tokens);
+    let (nums, strs) = literals(&tokens);
+    let tables: Vec<&Table> = db.all_tables();
+
+    // Saring tabel bila query menyebut oid atau nama tabel tertentu.
+    let pick_tables = || -> Vec<&Table> {
+        let by_oid: Vec<&Table> = tables
+            .iter()
+            .copied()
+            .filter(|t| nums.contains(&(TABLE_OID_BASE + t.table_id() as i64)))
+            .collect();
+        if !by_oid.is_empty() {
+            return by_oid;
+        }
+        let by_name: Vec<&Table> = tables
+            .iter()
+            .copied()
+            .filter(|t| strs.iter().any(|s| *s == t.name))
+            .collect();
+        if !by_name.is_empty() {
+            return by_name;
+        }
+        tables.clone()
+    };
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut emit = |f: &dyn Fn(&str) -> Value| {
+        rows.push(cols.iter().map(|c| f(c.to_lowercase().as_str())).collect());
+    };
+
+    // Query yang menggabungkan pg_class dengan katalog relasi lain (index, pewarisan,
+    // constraint, trigger, dll) tidak punya padanan di AxeraSQL -> hasil kosong.
+    const RELATED: &[&str] = &[
+        "pg_inherits",
+        "pg_index",
+        "pg_constraint",
+        "pg_trigger",
+        "pg_policy",
+        "pg_publication",
+        "pg_statistic_ext",
+        "pg_rewrite",
+        "pg_partitioned_table",
+        "pg_sequence",
+        "pg_depend",
+        "pg_foreign_table",
+    ];
+    let related = RELATED.iter().any(|r| lower.contains(r));
+    let source = if related && matches!(source.as_str(), "pg_class" | "pg_attribute") {
+        String::new()
+    } else {
+        source
+    };
+
+    match source.as_str() {
+        "pg_database" => emit(&|c| match c {
+            "oid" => Value::Int(1),
+            "datname" | "databasename" | "name" => text(DB_NAME),
+            "datistemplate" => Value::Bool(false),
+            "datallowconn" => Value::Bool(true),
+            "databaseowner" | "owner" | "rolname" | "datdba" => text("postgres"),
+            "datcollate" | "datctype" => text("C"),
+            "datconnlimit" => Value::Int(-1),
+            "spcname" | "tablespace" => text("pg_default"),
+            "encoding" => Value::Int(6),
+            "encodingname" | "pg_encoding_to_char" => text("UTF8"),
+            _ => Value::Null,
+        }),
+        "pg_tablespace" => emit(&|c| match c {
+            "oid" => Value::Int(1663),
+            "spcname" | "name" => text("pg_default"),
+            "spcowner" | "owner" => text("postgres"),
+            _ => Value::Null,
+        }),
+        "pg_roles" | "pg_user" | "pg_authid" | "pg_shadow" => emit(&|c| match c {
+            "oid" | "usesysid" => Value::Int(10),
+            "rolname" | "usename" | "name" => text("postgres"),
+            "rolsuper" | "usesuper" | "rolinherit" | "rolcreaterole" | "rolcreatedb"
+            | "rolcanlogin" | "usecreatedb" => Value::Bool(true),
+            "rolconnlimit" => Value::Int(-1),
+            _ => Value::Null,
+        }),
+        "pg_namespace" | "schemata" => {
+            // hanya schema public yang berisi tabel pengguna
+            let compact = lower.replace(' ', "");
+            let only_system =
+                compact.contains("='pg_catalog'") || compact.contains("='information_schema'");
+            if !only_system || compact.contains("'public'") {
+                emit(&|c| match c {
+                    "oid" | "nspoid" => Value::Int(NS_PUBLIC),
+                    "nspname" | "schemaname" | "schema_name" | "name" => text("public"),
+                    "nspowner" | "owner" | "schema_owner" | "rolname" => text("postgres"),
+                    "catalog_name" => text(DB_NAME),
+                    _ => Value::Null,
+                });
+            }
+        }
+        "pg_class" | "pg_tables" | "tables" | "pg_stat_user_tables" | "pg_statio_user_tables" => {
+            // relkind: hanya tabel biasa ('r') yang kita punya
+            let where_part = lower
+                .split(" where ")
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" where ");
+            let wants_tables = !where_part.contains("relkind") || where_part.contains("'r'");
+            let views_only =
+                source == "tables" && lower.contains("'view'") && !lower.contains("'base table'");
+            if wants_tables && !views_only {
+                for t in pick_tables() {
+                    let oid = TABLE_OID_BASE + t.table_id() as i64;
+                    let n = t.row_count() as i64;
+                    let has_index = t.has_any_index();
+                    emit(&|c| match c {
+                        "oid" | "relid" | "tableoid" | "table_oid" => Value::Int(oid),
+                        "relname" | "tablename" | "table_name" | "name" => text(&t.name),
+                        "relnamespace" => Value::Int(NS_PUBLIC),
+                        "nspname" | "schemaname" | "table_schema" | "schema" => text("public"),
+                        "table_catalog" => text(DB_NAME),
+                        "relkind" => text("r"),
+                        "type" => text("table"),
+                        "table_type" => text("BASE TABLE"),
+                        "relowner" | "owner" | "tableowner" | "rolname" => text("postgres"),
+                        "reltuples" | "n_live_tup" | "rows" | "row_count" => Value::Int(n),
+                        "relhasindex" | "hasindexes" => Value::Bool(has_index),
+                        "relpersistence" => text("p"),
+                        "relnatts" => Value::Int(t.columns.len() as i64),
+                        "is_insertable_into" => text("YES"),
+                        "relhaspkey" => Value::Bool(t.columns.iter().any(|c| c.primary_key)),
+                        "hasrules" | "hastriggers" | "relhasrules" | "relhastriggers"
+                        | "relhasoids" | "relispartition" | "relrowsecurity" => Value::Bool(false),
+                        "spcname" | "tablespace" => text("pg_default"),
+                        _ => Value::Null,
+                    });
+                }
+            }
+        }
+        "pg_attribute" | "columns" => {
+            for t in pick_tables() {
+                let oid = TABLE_OID_BASE + t.table_id() as i64;
+                for (i, col) in t.columns.iter().enumerate() {
+                    let (toid, typname, sqlname, typlen) = type_info(col.dtype);
+                    let serial = col.auto_increment;
+                    emit(&|c| match c {
+                        "attrelid" | "relid" | "oid" | "table_oid" => Value::Int(oid),
+                        "relname" | "table_name" | "tablename" => text(&t.name),
+                        "nspname" | "table_schema" | "schemaname" => text("public"),
+                        "table_catalog" => text(DB_NAME),
+                        "attname" | "column_name" | "name" | "field" => text(&col.name),
+                        "attnum" | "ordinal_position" | "position" => Value::Int(i as i64 + 1),
+                        "atttypid" | "typid" | "type_oid" => Value::Int(toid),
+                        "typname" | "udt_name" => text(typname),
+                        "data_type" | "format_type" | "type" | "typename" | "full_type" => {
+                            text(sqlname)
+                        }
+                        "attlen" | "typlen" => Value::Int(typlen),
+                        "atttypmod" | "typmod" => Value::Int(-1),
+                        "attnotnull" | "notnull" => Value::Bool(col.not_null),
+                        "is_nullable" => text(if col.not_null { "NO" } else { "YES" }),
+                        "atthasdef" | "hasdefault" => Value::Bool(serial),
+                        "column_default" | "adsrc" | "default_value" | "defaultvalue"
+                        | "pg_get_expr" => {
+                            if serial {
+                                text(&format!("nextval('{}_{}_seq'::regclass)", t.name, col.name))
+                            } else {
+                                Value::Null
+                            }
+                        }
+                        "attisdropped" | "attislocal_false" => Value::Bool(false),
+                        "attislocal" => Value::Bool(true),
+                        "attidentity" | "attgenerated" => text(""),
+                        "is_identity" | "is_generated" => text("NO"),
+                        "is_updatable" => text("YES"),
+                        "isprimarykey" | "is_primary_key" | "primarykey" => {
+                            Value::Bool(col.primary_key)
+                        }
+                        _ => Value::Null,
+                    });
+                }
+            }
+        }
+        "pg_type" => {
+            for t in [
+                DataType::Int,
+                DataType::Float,
+                DataType::Text,
+                DataType::Bool,
+            ] {
+                let (oid, typname, _, typlen) = type_info(t);
+                emit(&|c| match c {
+                    "oid" => Value::Int(oid),
+                    "typname" | "name" => text(typname),
+                    "typlen" => Value::Int(typlen),
+                    "typnamespace" => Value::Int(11),
+                    "nspname" => text("pg_catalog"),
+                    "typtype" => text("b"),
+                    _ => Value::Null,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    // tipe kolom mengikuti nilai (agar boolean dikirim sebagai 't'/'f', angka sebagai angka)
+    let types: Vec<DataType> = (0..cols.len())
+        .map(|i| {
+            rows.iter()
+                .find_map(|r| r[i].dtype())
+                .unwrap_or(DataType::Text)
+        })
+        .collect();
+    QueryResult {
+        columns: Some(cols.iter().cloned().zip(types).collect()),
+        tag: format!("SELECT {}", rows.len()),
+        rows,
+    }
+}

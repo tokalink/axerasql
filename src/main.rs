@@ -15,6 +15,7 @@ Opsi server:
   --memory             tanpa file (data hilang saat server mati)
   --fsync              fsync setiap commit (paling aman, lebih lambat)
   --password <pw>      wajibkan password (cleartext)
+  --log-queries        tampilkan setiap query yang diterima (untuk debug)
 ";
 
 fn main() {
@@ -33,6 +34,7 @@ fn main() {
     let mut memory = false;
     let mut fsync = false;
     let mut password = None;
+    let mut log_queries = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -42,6 +44,7 @@ fn main() {
             "--memory" => memory = true,
             "--fsync" => fsync = true,
             "--password" => password = it.next(),
+            "--log-queries" => log_queries = true,
             "-h" | "--help" => {
                 print!("{}", HELP);
                 return;
@@ -72,6 +75,9 @@ fn main() {
         );
     }
     let shared = pgwire::Shared::new(db, password);
+    shared
+        .log_queries
+        .store(log_queries, std::sync::atomic::Ordering::Relaxed);
     if let Err(e) = pgwire::serve(&format!("{}:{}", host, port), shared) {
         eprintln!("server berhenti: {}", e);
         std::process::exit(1);
