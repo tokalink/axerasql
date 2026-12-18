@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::engine::{Column, DbError};
+use crate::decimal::Dec;
 use crate::value::*;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -70,9 +71,12 @@ pub(crate) fn bind(e: &Expr, cols: &[Column]) -> Result<Expr, DbError> {
 pub(crate) fn to_number(v: Value) -> Result<Value, DbError> {
     match v {
         Value::Text(s) => {
-            if let Ok(i) = s.trim().parse::<i64>() {
+            let t = s.trim();
+            if let Ok(i) = t.parse::<i64>() {
                 Ok(Value::Int(i))
-            } else if let Some(f) = parse_float(&s) {
+            } else if let Some(d) = (!t.contains(['e', 'E'])).then(|| Dec::parse(t)).flatten() {
+                Ok(Value::Decimal(d))
+            } else if let Some(f) = parse_float(t) {
                 Ok(Value::Float(f))
             } else {
                 Err(data_err(format!("'{}' bukan angka", s)))
@@ -82,7 +86,96 @@ pub(crate) fn to_number(v: Value) -> Result<Value, DbError> {
             "42883",
             "operator aritmatika tidak berlaku untuk boolean",
         )),
+        Value::Date(_) | Value::Timestamp(_) | Value::Interval(_) => Err(DbError::new(
+            "42883",
+            "operator ini tidak berlaku untuk tanggal/waktu",
+        )),
         v => Ok(v),
+    }
+}
+
+fn overflow() -> DbError {
+    DbError::new("22003", "angka di luar jangkauan (overflow)")
+}
+
+fn div0() -> DbError {
+    DbError::new("22012", "pembagian dengan nol")
+}
+
+/// Aritmatika tanggal/waktu. None = bukan kombinasi tanggal/waktu.
+fn date_arith(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value, DbError>> {
+    use crate::datetime::{add_interval_ts, Interval, MICROS_PER_DAY};
+    let sign = match op {
+        BinOp::Add => 1,
+        BinOp::Sub => -1,
+        _ => 0,
+    };
+    let text_iv = |v: &Value| match v {
+        Value::Interval(iv) => Some(*iv),
+        Value::Text(t) => crate::datetime::parse_interval(t),
+        _ => None,
+    };
+    let r = match (a, b) {
+        (Value::Date(d), Value::Int(n)) if sign != 0 => {
+            Value::Date(d.checked_add((sign * n) as i32)?)
+        }
+        (Value::Int(n), Value::Date(d)) if sign == 1 => Value::Date(d.checked_add(*n as i32)?),
+        (Value::Date(x), Value::Date(y)) if sign == -1 => Value::Int(*x as i64 - *y as i64),
+        (Value::Timestamp(x), Value::Timestamp(y)) if sign == -1 => {
+            let diff = x - y;
+            Value::Interval(Interval {
+                months: 0,
+                days: diff / MICROS_PER_DAY,
+                micros: diff % MICROS_PER_DAY,
+            })
+        }
+        (Value::Timestamp(x), Value::Date(y)) if sign == -1 => {
+            let diff = x - *y as i64 * MICROS_PER_DAY;
+            Value::Interval(Interval { months: 0, days: diff / MICROS_PER_DAY, micros: diff % MICROS_PER_DAY })
+        }
+        (Value::Timestamp(t), iv) if sign != 0 && text_iv(iv).is_some() => {
+            Value::Timestamp(add_interval_ts(*t, text_iv(iv)?, sign))
+        }
+        (Value::Date(d), iv) if sign != 0 && text_iv(iv).is_some() => Value::Timestamp(
+            add_interval_ts(*d as i64 * MICROS_PER_DAY, text_iv(iv)?, sign),
+        ),
+        (Value::Interval(iv), Value::Timestamp(t)) if sign == 1 => {
+            Value::Timestamp(add_interval_ts(*t, *iv, 1))
+        }
+        (Value::Interval(iv), Value::Date(d)) if sign == 1 => {
+            Value::Timestamp(add_interval_ts(*d as i64 * MICROS_PER_DAY, *iv, 1))
+        }
+        (Value::Interval(x), Value::Interval(y)) if sign != 0 => Value::Interval(Interval {
+            months: x.months + sign * y.months,
+            days: x.days + sign * y.days,
+            micros: x.micros + sign * y.micros,
+        }),
+        (Value::Interval(x), Value::Int(n)) | (Value::Int(n), Value::Interval(x))
+            if op == BinOp::Mul =>
+        {
+            Value::Interval(Interval { months: x.months * n, days: x.days * n, micros: x.micros * n })
+        }
+        (Value::Date(_) | Value::Timestamp(_) | Value::Interval(_), _)
+        | (_, Value::Date(_) | Value::Timestamp(_) | Value::Interval(_)) => {
+            return Some(Err(DbError::new(
+                "42883",
+                format!("operator {} tidak berlaku untuk {} dan {}", op.sql(), type_label(a), type_label(b)),
+            )))
+        }
+        _ => return None,
+    };
+    Some(Ok(r))
+}
+
+fn type_label(v: &Value) -> String {
+    v.dtype().map(|t| t.sql_name().to_lowercase()).unwrap_or_else(|| "null".into())
+}
+
+fn dec_of(v: &Value) -> Option<Dec> {
+    match v {
+        Value::Int(i) => Some(Dec::from_i64(*i)),
+        Value::Decimal(d) => Some(*d),
+        _ => None,
     }
 }
 
@@ -90,43 +183,35 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value) -> Result<Value, DbError> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
+    if let Some(r) = date_arith(op, &a, &b) {
+        return r;
+    }
     let (a, b) = (to_number(a)?, to_number(b)?);
-    let overflow = || DbError::new("22003", "angka di luar jangkauan (overflow)");
-    let div0 = || DbError::new("22012", "pembagian dengan nol");
-    match (a, b) {
-        (Value::Int(x), Value::Int(y)) => Ok(Value::Int(match op {
-            BinOp::Add => x.checked_add(y).ok_or_else(overflow)?,
-            BinOp::Sub => x.checked_sub(y).ok_or_else(overflow)?,
-            BinOp::Mul => x.checked_mul(y).ok_or_else(overflow)?,
-            BinOp::Div => {
-                if y == 0 {
-                    return Err(div0());
+    match (&a, &b) {
+        (Value::Int(x), Value::Int(y)) => {
+            let (x, y) = (*x, *y);
+            Ok(Value::Int(match op {
+                BinOp::Add => x.checked_add(y).ok_or_else(overflow)?,
+                BinOp::Sub => x.checked_sub(y).ok_or_else(overflow)?,
+                BinOp::Mul => x.checked_mul(y).ok_or_else(overflow)?,
+                BinOp::Div => {
+                    if y == 0 {
+                        return Err(div0());
+                    }
+                    x.checked_div(y).ok_or_else(overflow)?
                 }
-                x.checked_div(y).ok_or_else(overflow)?
-            }
-            BinOp::Mod => {
-                if y == 0 {
-                    return Err(div0());
+                BinOp::Mod => {
+                    if y == 0 {
+                        return Err(div0());
+                    }
+                    x.checked_rem(y).ok_or_else(overflow)?
                 }
-                x.checked_rem(y).ok_or_else(overflow)?
-            }
-            _ => unreachable!(),
-        })),
-        (a, b) => {
-            let x = if let Value::Int(i) = a {
-                i as f64
-            } else if let Value::Float(f) = a {
-                f
-            } else {
-                0.0
-            };
-            let y = if let Value::Int(i) = b {
-                i as f64
-            } else if let Value::Float(f) = b {
-                f
-            } else {
-                0.0
-            };
+                _ => unreachable!(),
+            }))
+        }
+        (Value::Float(_), _) | (_, Value::Float(_)) => {
+            let x = a.as_f64().unwrap_or(0.0);
+            let y = b.as_f64().unwrap_or(0.0);
             Ok(Value::Float(match op {
                 BinOp::Add => x + y,
                 BinOp::Sub => x - y,
@@ -146,7 +231,144 @@ pub(crate) fn arith(op: BinOp, a: Value, b: Value) -> Result<Value, DbError> {
                 _ => unreachable!(),
             }))
         }
+        _ => {
+            let (x, y) = match (dec_of(&a), dec_of(&b)) {
+                (Some(x), Some(y)) => (x, y),
+                _ => return Err(DbError::new("42883", "operan aritmatika tidak valid")),
+            };
+            let r = match op {
+                BinOp::Add => x.add(y),
+                BinOp::Sub => x.sub(y),
+                BinOp::Mul => x.mul(y),
+                BinOp::Div => {
+                    if y.is_zero() {
+                        return Err(div0());
+                    }
+                    x.div(y)
+                }
+                BinOp::Mod => {
+                    if y.is_zero() {
+                        return Err(div0());
+                    }
+                    x.rem(y)
+                }
+                _ => unreachable!(),
+            };
+            Ok(Value::Decimal(r.ok_or_else(overflow)?))
+        }
     }
+}
+
+
+/// Bulatkan (atau potong) DECIMAL ke n digit; n negatif membulatkan ke puluhan/ratusan.
+fn dec_round(d: Dec, digits: i32, round: bool) -> Result<Dec, DbError> {
+    let digits = digits.clamp(-30, crate::decimal::MAX_SCALE as i32);
+    if digits >= d.s as i32 {
+        return Ok(d);
+    }
+    let drop = (d.s as i32 - digits) as u32;
+    let p = crate::decimal::pow10(drop).ok_or_else(overflow)?;
+    let q = d.m / p;
+    let r = d.m % p;
+    let q = if round && r.abs() * 2 >= p { q + r.signum() } else { q };
+    if digits >= 0 {
+        Ok(Dec::new(q, digits as u8))
+    } else {
+        let back = crate::decimal::pow10((-digits) as u32).ok_or_else(overflow)?;
+        Ok(Dec::new(q.checked_mul(back).ok_or_else(overflow)?, 0))
+    }
+}
+
+/// Nilai tanggal/waktu (atau teks yang bisa diparse) ke mikrodetik sejak epoch.
+fn to_micros(v: &Value) -> Result<Option<i64>, DbError> {
+    Ok(match v {
+        Value::Null => None,
+        Value::Timestamp(t) => Some(*t),
+        Value::Date(d) => Some(*d as i64 * crate::datetime::MICROS_PER_DAY),
+        Value::Text(_) => match coerce(v.clone(), DataType::Timestamp) {
+            Ok(Value::Timestamp(t)) => Some(t),
+            _ => return Err(data_err(format!("'{}' bukan tanggal/waktu yang valid", v))),
+        },
+        Value::Interval(iv) => Some(interval_approx_micros(iv)),
+        _ => return Err(DbError::new("42883", format!("'{}' bukan tanggal/waktu", v))),
+    })
+}
+
+/// Format tanggal gaya PostgreSQL to_char (YYYY, MM, DD, HH24, MI, SS, MS, Mon, Month, Dy)
+/// atau gaya MySQL DATE_FORMAT (%Y, %m, %d, %H, %i, %s).
+fn format_datetime(us: i64, fmt: &str, mysql: bool) -> String {
+    use crate::datetime::*;
+    let days = us.div_euclid(MICROS_PER_DAY);
+    let rem = us.rem_euclid(MICROS_PER_DAY);
+    let (y, m, d) = civil_from_days(days);
+    let secs = rem / 1_000_000;
+    let (hh, mi, ss) = (secs / 3600, (secs / 60) % 60, secs % 60);
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let dow = (days + 4).rem_euclid(7) as usize;
+    let mname = MONTHS[(m - 1) as usize];
+    let mut out = String::new();
+    if mysql {
+        let mut it = fmt.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('Y') => out.push_str(&format!("{:04}", y)),
+                Some('y') => out.push_str(&format!("{:02}", y % 100)),
+                Some('m') => out.push_str(&format!("{:02}", m)),
+                Some('c') => out.push_str(&m.to_string()),
+                Some('d') => out.push_str(&format!("{:02}", d)),
+                Some('e') => out.push_str(&d.to_string()),
+                Some('H') => out.push_str(&format!("{:02}", hh)),
+                Some('i') => out.push_str(&format!("{:02}", mi)),
+                Some('s') | Some('S') => out.push_str(&format!("{:02}", ss)),
+                Some('M') => out.push_str(mname),
+                Some('b') => out.push_str(&mname[..3]),
+                Some('W') => out.push_str(DAYS[dow]),
+                Some('a') => out.push_str(&DAYS[dow][..3]),
+                Some(o) => out.push(o),
+                None => out.push('%'),
+            }
+        }
+        return out;
+    }
+    let pats: [(&str, String); 16] = [
+        ("YYYY", format!("{:04}", y)),
+        ("HH24", format!("{:02}", hh)),
+        ("HH12", format!("{:02}", if hh % 12 == 0 { 12 } else { hh % 12 })),
+        ("Month", format!("{:<9}", mname)),
+        ("MONTH", format!("{:<9}", mname.to_uppercase())),
+        ("Mon", mname[..3].to_string()),
+        ("MON", mname[..3].to_uppercase()),
+        ("Day", format!("{:<9}", DAYS[dow])),
+        ("Dy", DAYS[dow][..3].to_string()),
+        ("YY", format!("{:02}", y % 100)),
+        ("MM", format!("{:02}", m)),
+        ("DD", format!("{:02}", d)),
+        ("HH", format!("{:02}", if hh % 12 == 0 { 12 } else { hh % 12 })),
+        ("MI", format!("{:02}", mi)),
+        ("SS", format!("{:02}", ss)),
+        ("MS", format!("{:03}", (rem % 1_000_000) / 1000)),
+    ];
+    let mut i = 0;
+    let b = fmt.as_bytes();
+    'outer: while i < fmt.len() {
+        for (p, v) in pats.iter() {
+            if fmt[i..].starts_with(p) {
+                out.push_str(v);
+                i += p.len();
+                continue 'outer;
+            }
+        }
+        let ch = fmt[i..].chars().next().unwrap();
+        let _ = b;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub(crate) fn like_match(s: &str, p: &str) -> bool {
@@ -260,6 +482,7 @@ pub fn eval_cow<'a>(e: &'a Expr, row: &'a [Value]) -> Result<Cow<'a, Value>, DbE
                     .ok_or_else(|| DbError::new("22003", "overflow"))?,
             ),
             Value::Float(f) => Value::Float(-f),
+            Value::Decimal(d) => Value::Decimal(d.neg().ok_or_else(overflow)?),
             v => v,
         },
         Expr::Not(x) => match eval(x, row)?.truthy() {
@@ -351,22 +574,339 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
         "abs" => {
             arity(1)?;
             match to_number(vals[0].clone())? {
-                Value::Int(i) => Value::Int(i.abs()),
+                Value::Int(i) => Value::Int(i.checked_abs().ok_or_else(overflow)?),
                 Value::Float(f) => Value::Float(f.abs()),
+                Value::Decimal(d) => Value::Decimal(d.abs()),
                 v => v,
             }
         }
-        "round" => {
+        "round" | "trunc" | "truncate" => {
             let digits = match vals.get(1) {
-                Some(Value::Int(d)) => *d as i32,
+                Some(v) if !v.is_null() => match to_number(v.clone())? {
+                    Value::Int(d) => d.clamp(-30, 30) as i32,
+                    _ => 0,
+                },
                 _ => 0,
             };
-            match to_number(vals.first().cloned().unwrap_or(Value::Null))? {
+            let first = vals.first().cloned().unwrap_or(Value::Null);
+            if matches!(first, Value::Timestamp(_) | Value::Date(_)) {
+                return Ok(first);
+            }
+            match to_number(first)? {
                 Value::Float(f) => {
                     let m = 10f64.powi(digits);
-                    Value::Float((f * m).round() / m)
+                    Value::Float(if name == "round" { (f * m).round() / m } else { (f * m).trunc() / m })
+                }
+                Value::Decimal(d) => Value::Decimal(dec_round(d, digits, name == "round")?),
+                Value::Int(i) if digits < 0 => {
+                    match dec_round(Dec::from_i64(i), digits, name == "round")?.to_i64() {
+                        Some(v) => Value::Int(v),
+                        None => return Err(overflow()),
+                    }
                 }
                 v => v,
+            }
+        }
+        "floor" | "ceil" | "ceiling" => {
+            arity(1)?;
+            match to_number(vals[0].clone())? {
+                Value::Float(f) => Value::Float(if name == "floor" { f.floor() } else { f.ceil() }),
+                Value::Decimal(d) => {
+                    let p = crate::decimal::pow10(d.s as u32).ok_or_else(overflow)?;
+                    let r = if name == "floor" { d.m.div_euclid(p) } else { -(-d.m).div_euclid(p) };
+                    Value::Decimal(Dec::new(r, 0))
+                }
+                v => v,
+            }
+        }
+        "sign" => {
+            arity(1)?;
+            match to_number(vals[0].clone())? {
+                Value::Int(i) => Value::Int(i.signum()),
+                Value::Float(f) => Value::Float(if f == 0.0 { 0.0 } else { f.signum() }),
+                Value::Decimal(d) => Value::Decimal(Dec::new(d.m.signum(), 0)),
+                v => v,
+            }
+        }
+        "power" | "pow" => {
+            arity(2)?;
+            match (vals[0].as_f64().or_else(|| to_number(vals[0].clone()).ok()?.as_f64()), vals[1].as_f64().or_else(|| to_number(vals[1].clone()).ok()?.as_f64())) {
+                (Some(x), Some(y)) => Value::Float(x.powf(y)),
+                _ => Value::Null,
+            }
+        }
+        "sqrt" | "ln" | "log" | "log10" | "exp" => {
+            arity(1)?;
+            match to_number(vals[0].clone())?.as_f64() {
+                Some(x) => {
+                    if (name == "sqrt" && x < 0.0) || (name != "sqrt" && name != "exp" && x <= 0.0) {
+                        return Err(DbError::new("2201F", format!("argumen {}() tidak valid", name)));
+                    }
+                    Value::Float(match name {
+                        "sqrt" => x.sqrt(),
+                        "ln" => x.ln(),
+                        "exp" => x.exp(),
+                        _ => x.log10(),
+                    })
+                }
+                None => Value::Null,
+            }
+        }
+        "mod" => {
+            arity(2)?;
+            arith(BinOp::Mod, vals[0].clone(), vals[1].clone())?
+        }
+        "greatest" | "least" => {
+            let mut best = Value::Null;
+            for v in vals.iter().filter(|v| !v.is_null()) {
+                let better = best.is_null()
+                    || match compare(v, &best) {
+                        Some(Ordering::Greater) => name == "greatest",
+                        Some(Ordering::Less) => name == "least",
+                        _ => false,
+                    };
+                if better {
+                    best = v.clone();
+                }
+            }
+            best
+        }
+        "nullif" => {
+            arity(2)?;
+            if compare(&vals[0], &vals[1]) == Some(Ordering::Equal) {
+                Value::Null
+            } else {
+                vals[0].clone()
+            }
+        }
+        "ifnull" | "nvl" => {
+            arity(2)?;
+            if vals[0].is_null() {
+                vals[1].clone()
+            } else {
+                vals[0].clone()
+            }
+        }
+        "if" => {
+            arity(3)?;
+            if vals[0].truthy() == Some(true) {
+                vals[1].clone()
+            } else {
+                vals[2].clone()
+            }
+        }
+        "trim" | "btrim" | "ltrim" | "rtrim" => {
+            let Some(s) = vals.first().and_then(|v| v.to_text()) else { return Ok(Value::Null) };
+            let chars: Vec<char> = match vals.get(1).and_then(|v| v.to_text()) {
+                Some(c) => c.chars().collect(),
+                None => vec![' '],
+            };
+            Value::Text(match name {
+                "ltrim" => s.trim_start_matches(&chars[..]).to_string(),
+                "rtrim" => s.trim_end_matches(&chars[..]).to_string(),
+                _ => s.trim_matches(&chars[..]).to_string(),
+            })
+        }
+        "substring" | "substr" => {
+            let Some(s) = vals.first().and_then(|v| v.to_text()) else { return Ok(Value::Null) };
+            let start = match vals.get(1).map(|v| coerce(v.clone(), DataType::Int)) {
+                Some(Ok(Value::Int(i))) => i,
+                _ => 1,
+            };
+            let len = match vals.get(2).map(|v| coerce(v.clone(), DataType::Int)) {
+                Some(Ok(Value::Int(i))) => Some(i),
+                _ => None,
+            };
+            if let Some(l) = len {
+                if l < 0 {
+                    return Err(DbError::new("22011", "panjang substring negatif"));
+                }
+            }
+            let chars: Vec<char> = s.chars().collect();
+            let (from, to) = match len {
+                Some(l) => (start - 1, start - 1 + l),
+                None => (start - 1, chars.len() as i64),
+            };
+            let from = from.clamp(0, chars.len() as i64) as usize;
+            let to = to.clamp(0, chars.len() as i64) as usize;
+            Value::Text(if from < to { chars[from..to].iter().collect() } else { String::new() })
+        }
+        "left" | "right" => {
+            arity(2)?;
+            let Some(s) = vals[0].to_text() else { return Ok(Value::Null) };
+            let n = match coerce(vals[1].clone(), DataType::Int) {
+                Ok(Value::Int(i)) => i,
+                _ => return Ok(Value::Null),
+            };
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            let take = if n >= 0 { n.min(len) } else { (len + n).max(0) } as usize;
+            Value::Text(if name == "left" {
+                chars[..take].iter().collect()
+            } else {
+                chars[chars.len() - take..].iter().collect()
+            })
+        }
+        "replace" => {
+            arity(3)?;
+            match (vals[0].to_text(), vals[1].to_text(), vals[2].to_text()) {
+                (Some(s), Some(f), Some(t)) if !f.is_empty() => Value::Text(s.replace(&f, &t)),
+                (Some(s), Some(_), Some(_)) => Value::Text(s),
+                _ => Value::Null,
+            }
+        }
+        "position" | "strpos" | "instr" | "locate" => {
+            arity(2)?;
+            let (hay, needle) = if name == "locate" { (1, 0) } else { (0, 1) };
+            match (vals[hay].to_text(), vals[needle].to_text()) {
+                (Some(h), Some(n)) => Value::Int(match h.find(&n) {
+                    Some(b) => h[..b].chars().count() as i64 + 1,
+                    None => 0,
+                }),
+                _ => Value::Null,
+            }
+        }
+        "repeat" => {
+            arity(2)?;
+            match (vals[0].to_text(), coerce(vals[1].clone(), DataType::Int)) {
+                (Some(s), Ok(Value::Int(n))) => {
+                    let n = n.max(0) as usize;
+                    if s.len().saturating_mul(n) > 10 << 20 {
+                        return Err(DbError::new("54000", "hasil repeat() terlalu besar"));
+                    }
+                    Value::Text(s.repeat(n))
+                }
+                _ => Value::Null,
+            }
+        }
+        "reverse" => {
+            arity(1)?;
+            match vals[0].to_text() {
+                Some(s) => Value::Text(s.chars().rev().collect()),
+                None => Value::Null,
+            }
+        }
+        "lpad" | "rpad" => {
+            let Some(s) = vals.first().and_then(|v| v.to_text()) else { return Ok(Value::Null) };
+            let n = match vals.get(1).map(|v| coerce(v.clone(), DataType::Int)) {
+                Some(Ok(Value::Int(i))) => i.clamp(0, 10_000_000) as usize,
+                _ => return Ok(Value::Null),
+            };
+            let fill: Vec<char> = vals.get(2).and_then(|v| v.to_text()).unwrap_or(" ".into()).chars().collect();
+            let chars: Vec<char> = s.chars().collect();
+            if chars.len() >= n || fill.is_empty() {
+                Value::Text(chars[..n.min(chars.len())].iter().collect())
+            } else {
+                let pad: String = fill.iter().cycle().take(n - chars.len()).collect();
+                Value::Text(if name == "lpad" { pad + &s } else { s + &pad })
+            }
+        }
+        "concat_ws" => {
+            let Some(sep) = vals.first().and_then(|v| v.to_text()) else { return Ok(Value::Null) };
+            Value::Text(vals[1..].iter().filter_map(|v| v.to_text()).collect::<Vec<_>>().join(&sep))
+        }
+        "md5" => {
+            arity(1)?;
+            match vals[0].to_text() {
+                Some(s) => Value::Text(crate::auth::md5_hex(s.as_bytes())),
+                None => Value::Null,
+            }
+        }
+        "now" | "current_timestamp" | "localtimestamp" | "transaction_timestamp"
+        | "statement_timestamp" | "clock_timestamp" | "sysdate" | "getdate" => {
+            Value::Timestamp(crate::datetime::now_micros())
+        }
+        "current_date" | "curdate" => {
+            let now = crate::datetime::now_micros();
+            Value::Date(now.div_euclid(crate::datetime::MICROS_PER_DAY) as i32)
+        }
+        "current_time" | "localtime" | "curtime" => {
+            let now = crate::datetime::now_micros();
+            let ts = crate::datetime::format_timestamp(now - now.rem_euclid(1_000_000));
+            Value::Text(ts[11..].to_string())
+        }
+        "date_part" | "extract" => {
+            arity(2)?;
+            let Some(field) = vals[0].to_text() else { return Ok(Value::Null) };
+            let Some(us) = to_micros(&vals[1])? else { return Ok(Value::Null) };
+            match crate::datetime::extract(&field.to_ascii_lowercase(), us) {
+                Some(f) if f.fract() == 0.0 && f.abs() < 9e15 => Value::Decimal(Dec::from_i64(f as i64)),
+                Some(f) => Value::Decimal(Dec::from_f64(f).unwrap_or(Dec::new(0, 0))),
+                None => return Err(DbError::new("22023", format!("field \"{}\" tidak dikenal", field))),
+            }
+        }
+        "year" | "month" | "day" | "hour" | "minute" | "second" | "quarter" | "dayofmonth"
+        | "dayofweek" | "dayofyear" | "week" => {
+            arity(1)?;
+            let Some(us) = to_micros(&vals[0])? else { return Ok(Value::Null) };
+            let field = match name {
+                "dayofmonth" => "day",
+                "dayofyear" => "doy",
+                "dayofweek" => "dow",
+                f => f,
+            };
+            let f = crate::datetime::extract(field, us).unwrap_or(0.0);
+            Value::Int(if name == "dayofweek" { f as i64 + 1 } else { f as i64 })
+        }
+        "date_trunc" => {
+            arity(2)?;
+            let Some(field) = vals[0].to_text() else { return Ok(Value::Null) };
+            let Some(us) = to_micros(&vals[1])? else { return Ok(Value::Null) };
+            match crate::datetime::trunc(&field.to_ascii_lowercase(), us) {
+                Some(t) => Value::Timestamp(t),
+                None => return Err(DbError::new("22023", format!("unit \"{}\" tidak dikenal", field))),
+            }
+        }
+        "date" | "to_date" => {
+            let Some(us) = to_micros(vals.first().unwrap_or(&Value::Null))? else { return Ok(Value::Null) };
+            Value::Date(us.div_euclid(crate::datetime::MICROS_PER_DAY) as i32)
+        }
+        "to_timestamp" => {
+            arity(1)?;
+            match &vals[0] {
+                Value::Null => Value::Null,
+                v @ (Value::Int(_) | Value::Float(_) | Value::Decimal(_)) => {
+                    Value::Timestamp((v.as_f64().unwrap_or(0.0) * 1e6).round() as i64)
+                }
+                v => match to_micros(v)? {
+                    Some(us) => Value::Timestamp(us),
+                    None => Value::Null,
+                },
+            }
+        }
+        "age" => {
+            let a = to_micros(vals.first().unwrap_or(&Value::Null))?;
+            let b = match vals.get(1) {
+                Some(v) => to_micros(v)?,
+                None => {
+                    let now = crate::datetime::now_micros();
+                    Some(now - now.rem_euclid(crate::datetime::MICROS_PER_DAY))
+                }
+            };
+            match (a, b) {
+                (Some(a), Some(b)) => arith(BinOp::Sub, Value::Timestamp(a), Value::Timestamp(b))?,
+                _ => Value::Null,
+            }
+        }
+        "datediff" => {
+            arity(2)?;
+            match (to_micros(&vals[0])?, to_micros(&vals[1])?) {
+                (Some(a), Some(b)) => Value::Int(
+                    a.div_euclid(crate::datetime::MICROS_PER_DAY) - b.div_euclid(crate::datetime::MICROS_PER_DAY),
+                ),
+                _ => Value::Null,
+            }
+        }
+        "to_char" | "date_format" => {
+            arity(2)?;
+            let Some(fmt) = vals[1].to_text() else { return Ok(Value::Null) };
+            match &vals[0] {
+                Value::Null => Value::Null,
+                v @ (Value::Int(_) | Value::Float(_) | Value::Decimal(_)) => Value::Text(v.to_text().unwrap_or_default()),
+                v => match to_micros(v)? {
+                    Some(us) => Value::Text(format_datetime(us, &fmt, name == "date_format")),
+                    None => Value::Null,
+                },
             }
         }
         "coalesce" => vals
@@ -393,6 +933,7 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
 
 /// Tebak tipe hasil ekspresi (dibutuhkan untuk RowDescription sebelum data ada).
 pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
+    use crate::decimal::FREE;
     match e {
         Expr::Literal(v) => v.dtype().unwrap_or(DataType::Text),
         Expr::ColumnIdx(i) => cols.get(*i).map(|c| c.dtype).unwrap_or(DataType::Text),
@@ -401,11 +942,21 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
             BinOp::Concat => DataType::Text,
             BinOp::And | BinOp::Or => DataType::Bool,
             op if op.is_comparison() => DataType::Bool,
-            _ => {
-                if expr_type(l, cols) == DataType::Float || expr_type(r, cols) == DataType::Float {
-                    DataType::Float
-                } else {
-                    DataType::Int
+            op => {
+                let (a, b) = (expr_type(l, cols), expr_type(r, cols));
+                use DataType::*;
+                match (a, b) {
+                    (Date, Date) => Int,
+                    (Timestamp, Timestamp) | (Timestamp, Date) => Interval,
+                    (Date, Int) | (Int, Date) => Date,
+                    (Date | Timestamp, _) | (Interval, Date | Timestamp) => Timestamp,
+                    (Interval, _) | (_, Interval) => Interval,
+                    (Float, _) | (_, Float) => Float,
+                    (Decimal(_), _) | (_, Decimal(_)) => Decimal(FREE),
+                    (Int, Int) => Int,
+                    // teks (mis. parameter) di aritmatika: tipe ditentukan saat eksekusi
+                    _ if *op == BinOp::Div => Decimal(FREE),
+                    _ => Decimal(FREE),
                 }
             }
         },
@@ -413,15 +964,42 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
         Expr::Not(_) | Expr::IsNull(..) | Expr::InList(..) | Expr::Like(..) => DataType::Bool,
         Expr::CountStar => DataType::Int,
         Expr::Cast(_, t) => *t,
-        Expr::Function(name, args) => match name.as_str() {
-            "count" | "length" | "char_length" => DataType::Int,
-            "avg" => DataType::Float,
-            "sum" | "min" | "max" | "abs" | "round" | "coalesce" => args
-                .first()
-                .map(|a| expr_type(a, cols))
-                .unwrap_or(DataType::Text),
-            _ => DataType::Text,
-        },
+        Expr::Function(name, args) => {
+            let first = || args.first().map(|a| expr_type(a, cols)).unwrap_or(DataType::Text);
+            match name.as_str() {
+                "count" | "length" | "char_length" | "position" | "strpos" | "instr" | "locate"
+                | "year" | "month" | "day" | "hour" | "minute" | "second" | "quarter"
+                | "dayofmonth" | "dayofweek" | "dayofyear" | "week" | "datediff"
+                | "pg_backend_pid" => DataType::Int,
+                "avg" => match first() {
+                    DataType::Float => DataType::Float,
+                    _ => DataType::Decimal(FREE),
+                },
+                "sum" => match first() {
+                    DataType::Decimal(_) => DataType::Decimal(FREE),
+                    t => t,
+                },
+                "round" | "trunc" | "truncate" => match first() {
+                    DataType::Decimal(_) => DataType::Decimal(FREE),
+                    t => t,
+                },
+                "date_part" | "extract" => DataType::Decimal(FREE),
+                "floor" | "ceil" | "ceiling" | "sign" => match first() {
+                    DataType::Decimal(_) => DataType::Decimal(FREE),
+                    t => t,
+                },
+                "power" | "pow" | "sqrt" | "ln" | "log" | "log10" | "exp" => DataType::Float,
+                "now" | "current_timestamp" | "localtimestamp" | "transaction_timestamp"
+                | "statement_timestamp" | "clock_timestamp" | "sysdate" | "getdate"
+                | "date_trunc" | "to_timestamp" => DataType::Timestamp,
+                "current_date" | "curdate" | "date" | "to_date" => DataType::Date,
+                "age" => DataType::Interval,
+                "min" | "max" | "abs" | "coalesce" | "greatest" | "least" | "nullif" | "ifnull"
+                | "nvl" | "mod" => first(),
+                "if" => args.get(1).map(|a| expr_type(a, cols)).unwrap_or(DataType::Text),
+                _ => DataType::Text,
+            }
+        }
     }
 }
 
@@ -509,11 +1087,19 @@ impl Acc {
         self.sum = match (&self.sum, v) {
             (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
                 Some(s) => Value::Int(s),
-                None => Value::Float(*a as f64 + *b as f64),
+                // lewati batas BIGINT: lanjut dengan DECIMAL agar tetap tepat
+                None => Value::Decimal(
+                    Dec::from_i64(*a).add(Dec::from_i64(*b)).ok_or_else(overflow)?,
+                ),
             },
             (Value::Float(a), Value::Float(b)) => Value::Float(a + b),
-            (Value::Null, Value::Int(_) | Value::Float(_)) => v.clone(),
+            (Value::Decimal(a), Value::Decimal(b)) => {
+                Value::Decimal(a.add(*b).ok_or_else(overflow)?)
+            }
+            (Value::Null, Value::Int(_) | Value::Float(_) | Value::Decimal(_)) => v.clone(),
+            (Value::Null, Value::Interval(_)) => v.clone(),
             (Value::Null, v) => to_number(v.clone())?,
+            (a, b @ Value::Interval(_)) => arith(BinOp::Add, a.clone(), b.clone())?,
             (a, b) => arith(BinOp::Add, a.clone(), to_number(b.clone())?)?,
         };
         Ok(())
@@ -540,11 +1126,28 @@ impl Acc {
         match kind {
             AggKind::CountStar | AggKind::Count => Value::Int(self.count),
             AggKind::Sum => self.sum.clone(),
-            AggKind::Avg => match &self.sum {
-                Value::Int(s) => Value::Float(*s as f64 / self.count as f64),
-                Value::Float(s) => Value::Float(s / self.count as f64),
-                _ => Value::Null,
-            },
+            AggKind::Avg => {
+                if self.count == 0 {
+                    return Value::Null;
+                }
+                match &self.sum {
+                    Value::Int(s) => Dec::from_i64(*s)
+                        .div(Dec::from_i64(self.count))
+                        .map(|d| Value::Decimal(d.rescale(d.s.min(16)).unwrap_or(d)))
+                        .unwrap_or(Value::Null),
+                    Value::Decimal(s) => s
+                        .div(Dec::from_i64(self.count))
+                        .map(Value::Decimal)
+                        .unwrap_or(Value::Null),
+                    Value::Float(s) => Value::Float(s / self.count as f64),
+                    Value::Interval(iv) => Value::Interval(crate::datetime::Interval {
+                        months: iv.months / self.count,
+                        days: iv.days / self.count,
+                        micros: iv.micros / self.count,
+                    }),
+                    _ => Value::Null,
+                }
+            }
             AggKind::Min | AggKind::Max => self.best.clone(),
         }
     }

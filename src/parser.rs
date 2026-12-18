@@ -240,12 +240,17 @@ impl Parser {
             return Err("UNIQUE INDEX belum didukung (pakai PRIMARY KEY)".into());
         }
         if self.eat_kw("index") {
+            self.eat_kw("concurrently");
             let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident()?;
+            let name = if self.is_kw("on") { None } else { Some(self.parse_ident()?) };
             self.expect_kw("on")?;
             let table = self.parse_table_name()?;
+            if self.eat_kw("using") {
+                self.parse_ident()?; // btree/hash: diabaikan
+            }
             self.expect(&Token::LParen)?;
             let column = self.parse_ident()?;
+            let name = name.unwrap_or_else(|| format!("{}_{}_idx", table, column));
             if self.eat(&Token::Comma) {
                 return Err("index multi-kolom belum didukung".into());
             }
@@ -321,32 +326,62 @@ impl Parser {
     /// Mengembalikan (tipe, auto_increment).
     fn parse_type(&mut self) -> Result<(DataType, bool), String> {
         let name = self.parse_ident()?;
-        let r = match name.as_str() {
+        let mut args: Vec<i64> = Vec::new();
+        let mut r = match name.as_str() {
             "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" | "tinyint"
             | "mediumint" => (DataType::Int, false),
-            "serial" | "bigserial" | "smallserial" => (DataType::Int, true),
-            "float" | "real" | "float4" | "float8" | "numeric" | "decimal" => {
-                (DataType::Float, false)
+            "serial" | "bigserial" | "smallserial" | "serial4" | "serial8" => (DataType::Int, true),
+            "float" | "real" | "float4" | "float8" => (DataType::Float, false),
+            "numeric" | "decimal" | "dec" | "number" => {
+                (DataType::Decimal(crate::decimal::FREE), false)
             }
+            "money" => (DataType::Decimal(2), false),
             "double" => {
                 self.eat_kw("precision");
                 (DataType::Float, false)
             }
-            "text" | "varchar" | "char" | "character" | "string" | "uuid" | "json" | "jsonb" => {
+            "text" | "varchar" | "char" | "character" | "string" | "uuid" | "json" | "jsonb"
+            | "nvarchar" | "nchar" | "longtext" | "mediumtext" | "tinytext" | "bpchar" | "name"
+            | "enum" | "time" | "timetz" | "bytea" | "blob" | "longblob" => {
                 self.eat_kw("varying");
                 (DataType::Text, false)
             }
-            "bool" | "boolean" => (DataType::Bool, false),
+            "bool" | "boolean" | "bit" => (DataType::Bool, false),
+            "date" => (DataType::Date, false),
+            "timestamp" | "timestamptz" | "datetime" => (DataType::Timestamp, false),
+            "interval" => (DataType::Interval, false),
+            "regclass" | "oid" | "regtype" | "regproc" => (DataType::Int, false),
             other => return Err(format!("tipe data tidak dikenal: {}", other)),
         };
-        // abaikan panjang/presisi seperti VARCHAR(255) atau NUMERIC(10,2)
+        // panjang/presisi seperti VARCHAR(255) atau NUMERIC(10,2)
         if self.eat(&Token::LParen) {
-            while !self.eat(&Token::RParen) {
-                if self.next().is_none() {
-                    return Err("tanda kurung tipe tidak ditutup".into());
+            loop {
+                match self.next() {
+                    Some(Token::RParen) => break,
+                    Some(Token::Number(n)) => args.push(n.parse().unwrap_or(0)),
+                    Some(_) => {}
+                    None => return Err("tanda kurung tipe tidak ditutup".into()),
                 }
             }
         }
+        if let DataType::Decimal(_) = r.0 {
+            if let Some(p) = args.first() {
+                let scale = args.get(1).copied().unwrap_or(0);
+                if !(1..=38).contains(p) || scale < 0 || scale > *p || scale > crate::decimal::MAX_SCALE as i64 {
+                    return Err(format!("presisi NUMERIC({},{}) tidak valid (maks 38)", p, scale));
+                }
+                r.0 = DataType::Decimal(scale as u8);
+            }
+        }
+        if r.0 == DataType::Timestamp || name == "time" || name == "timetz" {
+            // WITH/WITHOUT TIME ZONE
+            if self.is_kw("with") || self.is_kw("without") {
+                self.pos += 1;
+                self.expect_kw("time")?;
+                self.expect_kw("zone")?;
+            }
+        }
+        if self.eat_kw("unsigned") {}
         if self.eat_kw("auto_increment") {
             return Ok((r.0, true));
         }
@@ -703,6 +738,9 @@ impl Parser {
             return Ok(match e {
                 Expr::Literal(Value::Int(i)) => Expr::Literal(Value::Int(-i)),
                 Expr::Literal(Value::Float(f)) => Expr::Literal(Value::Float(-f)),
+                Expr::Literal(Value::Decimal(d)) if d.m != i128::MIN => {
+                    Expr::Literal(Value::Decimal(crate::decimal::Dec::new(-d.m, d.s)))
+                }
                 e => Expr::Neg(Box::new(e)),
             });
         }
@@ -723,6 +761,11 @@ impl Parser {
                 if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                     if let Ok(i) = s.parse::<i64>() {
                         return Ok(Expr::Literal(Value::Int(i)));
+                    }
+                }
+                if !s.contains('e') && !s.contains('E') {
+                    if let Some(d) = crate::decimal::Dec::parse(&s) {
+                        return Ok(Expr::Literal(Value::Decimal(d)));
                     }
                 }
                 s.parse::<f64>()
@@ -746,6 +789,46 @@ impl Parser {
                     if self.peek() != Some(&Token::LParen) =>
                 {
                     Ok(Expr::Function(s, vec![]))
+                }
+                "date" | "timestamp" | "timestamptz" | "interval" | "numeric" | "decimal"
+                    if matches!(self.peek(), Some(Token::Str(_))) =>
+                {
+                    // literal bertipe: DATE '2024-01-01', INTERVAL '1 day'
+                    self.pos -= 1;
+                    let (t, _) = self.parse_type()?;
+                    let Some(Token::Str(v)) = self.next() else { unreachable!() };
+                    let mut lit = Expr::Cast(Box::new(Expr::Literal(Value::Text(v))), t);
+                    if t == DataType::Interval {
+                        // INTERVAL '3' DAY
+                        if let Some(Token::Ident(u)) = self.peek().cloned() {
+                            if matches!(u.as_str(), "year" | "month" | "day" | "hour" | "minute" | "second" | "week") {
+                                self.pos += 1;
+                                if let Expr::Cast(inner, _) = &lit {
+                                    if let Expr::Literal(Value::Text(n)) = &**inner {
+                                        lit = Expr::Cast(Box::new(Expr::Literal(Value::Text(format!("{} {}", n, u)))), t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(lit)
+                }
+                "current_date" | "current_timestamp" | "localtimestamp" | "current_time" | "localtime"
+                    if self.peek() != Some(&Token::LParen) =>
+                {
+                    Ok(Expr::Function(s, vec![]))
+                }
+                "extract" if self.peek() == Some(&Token::LParen) => {
+                    // EXTRACT(field FROM expr)
+                    self.pos += 1;
+                    let field = match self.next() {
+                        Some(Token::Ident(f)) | Some(Token::Str(f)) | Some(Token::QuotedIdent(f)) => f.to_ascii_lowercase(),
+                        _ => return Err("EXTRACT butuh nama field".into()),
+                    };
+                    self.expect_kw("from")?;
+                    let e = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    Ok(Expr::Function("date_part".into(), vec![Expr::Literal(Value::Text(field)), e]))
                 }
                 "cast" => {
                     self.expect(&Token::LParen)?;

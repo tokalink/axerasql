@@ -1973,6 +1973,48 @@ mod tests {
         db.run_sql(sql).unwrap().pop().unwrap().rows
     }
 
+    /// Hasil query sebagai teks (seperti yang dilihat klien).
+    fn qt(db: &mut Database, sql: &str) -> Vec<Vec<String>> {
+        q(db, sql)
+            .into_iter()
+            .map(|r| r.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect())
+            .collect()
+    }
+
+    #[test]
+    fn decimal_money() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE akun (id INT PRIMARY KEY, saldo NUMERIC(18,2) NOT NULL)").unwrap();
+        db.run_sql("INSERT INTO akun VALUES (1, 0.1), (2, 0.2), (3, '1000000000000.555')").unwrap();
+        assert_eq!(qt(&mut db, "SELECT saldo FROM akun WHERE id = 3"), vec![vec!["1000000000000.56"]]);
+        assert_eq!(qt(&mut db, "SELECT sum(saldo) FROM akun WHERE id < 3"), vec![vec!["0.30"]]);
+        assert_eq!(qt(&mut db, "SELECT saldo FROM akun WHERE saldo = 0.3 - 0.1"), vec![vec!["0.20"]]);
+        db.run_sql("UPDATE akun SET saldo = saldo * 1.1 WHERE id = 1").unwrap();
+        assert_eq!(qt(&mut db, "SELECT saldo FROM akun WHERE id = 1"), vec![vec!["0.11"]]);
+        assert_eq!(qt(&mut db, "SELECT round(10 / 3.0, 2), 7 / 2, 7.0 / 2"), vec![vec!["3.33", "3", "3.5000000000"]]);
+        db.run_sql("CREATE INDEX ON akun (saldo)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT id FROM akun WHERE saldo = 0.20"), vec![vec!["2"]]);
+        assert_eq!(qt(&mut db, "SELECT id FROM akun WHERE saldo > 0.15 ORDER BY saldo"), vec![vec!["2"], vec!["3"]]);
+        assert_eq!(qt(&mut db, "SELECT floor(-1.5), ceil(-1.5), abs(-2.25), round(2.345, 2)"), vec![vec!["-2", "-1", "2.25", "2.35"]]);
+    }
+
+    #[test]
+    fn dates() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE trx (id INT PRIMARY KEY, tgl DATE, waktu TIMESTAMP)").unwrap();
+        db.run_sql("INSERT INTO trx VALUES (1, '2024-01-31', '2024-01-31 23:59:59'), (2, '2024-02-29', '2024-03-01 08:00:00.25')").unwrap();
+        assert_eq!(qt(&mut db, "SELECT tgl + 1, tgl + INTERVAL '1 month' FROM trx WHERE id = 1"),
+            vec![vec!["2024-02-01", "2024-02-29 00:00:00"]]);
+        assert_eq!(qt(&mut db, "SELECT id FROM trx WHERE tgl >= '2024-02-01'"), vec![vec!["2"]]);
+        assert_eq!(qt(&mut db, "SELECT extract(month FROM waktu), date_trunc('day', waktu) FROM trx WHERE id = 2"),
+            vec![vec!["3", "2024-03-01 00:00:00"]]);
+        assert_eq!(qt(&mut db, "SELECT waktu - CAST('2024-03-01' AS TIMESTAMP) FROM trx WHERE id = 2"), vec![vec!["08:00:00.25"]]);
+        assert_eq!(qt(&mut db, "SELECT DATE '2024-03-10' - DATE '2024-03-01'"), vec![vec!["9"]]);
+        assert_eq!(qt(&mut db, "SELECT to_char(waktu, 'DD Mon YYYY HH24:MI') FROM trx WHERE id = 1"), vec![vec!["31 Jan 2024 23:59"]]);
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM trx GROUP BY date_trunc('month', tgl) ORDER BY 1"), vec![vec!["1"], vec!["1"]]);
+        assert!(db.run_sql("INSERT INTO trx VALUES (3, '2023-02-29', NULL)").is_err());
+    }
+
     #[test]
     fn crud() {
         let mut db = Database::in_memory();
@@ -1988,7 +2030,7 @@ mod tests {
         );
         assert_eq!(
             q(&mut db, "SELECT count(*), sum(age), avg(age) FROM users"),
-            vec![vec![Value::Int(3), Value::Int(50), Value::Float(25.0)]]
+            vec![vec![Value::Int(3), Value::Int(50), Value::Decimal(crate::decimal::Dec::from_i64(25))]]
         );
         db.run_sql("UPDATE users SET age = age + 1 WHERE name LIKE 'a%'")
             .unwrap();

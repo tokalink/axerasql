@@ -187,6 +187,25 @@ impl TxnEncoder {
                         self.buf.push(4);
                         self.buf.push(*b as u8);
                     }
+                    Value::Decimal(d) => {
+                        self.buf.push(5);
+                        self.buf.extend_from_slice(&d.m.to_le_bytes());
+                        self.buf.push(d.s);
+                    }
+                    Value::Date(d) => {
+                        self.buf.push(6);
+                        self.buf.extend_from_slice(&d.to_le_bytes());
+                    }
+                    Value::Timestamp(t) => {
+                        self.buf.push(7);
+                        self.buf.extend_from_slice(&t.to_le_bytes());
+                    }
+                    Value::Interval(iv) => {
+                        self.buf.push(8);
+                        self.buf.extend_from_slice(&iv.months.to_le_bytes());
+                        self.buf.extend_from_slice(&iv.days.to_le_bytes());
+                        self.buf.extend_from_slice(&iv.micros.to_le_bytes());
+                    }
                 }
             }
         }
@@ -246,6 +265,17 @@ impl<'a> Dec<'a> {
                 2 => Value::Float(f64::from_bits(self.u64()?)),
                 3 => Value::Text(self.string()?),
                 4 => Value::Bool(self.u8()? != 0),
+                5 => {
+                    let m = i128::from_le_bytes(self.take(16)?.try_into().unwrap());
+                    Value::Decimal(crate::decimal::Dec::new(m, self.u8()?))
+                }
+                6 => Value::Date(self.u32()? as i32),
+                7 => Value::Timestamp(self.u64()? as i64),
+                8 => Value::Interval(crate::datetime::Interval {
+                    months: self.u64()? as i64,
+                    days: self.u64()? as i64,
+                    micros: self.u64()? as i64,
+                }),
                 t => return Err(format!("tag nilai WAL tidak dikenal: {}", t)),
             });
         }

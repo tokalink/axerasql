@@ -29,7 +29,7 @@ impl BinOp {
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         )
     }
-    fn sql(self) -> &'static str {
+    pub fn sql(self) -> &'static str {
         match self {
             BinOp::Eq => "=",
             BinOp::Neq => "<>",
@@ -350,6 +350,16 @@ impl fmt::Display for Expr {
                 ),
                 Value::Text(s) => write!(f, "{}", quote_str(s)),
                 Value::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
+                Value::Decimal(d) if d.m < 0 => write!(f, "({})", d),
+                Value::Decimal(d) if d.s == 0 => write!(f, "CAST('{}' AS NUMERIC)", d),
+                Value::Decimal(d) => write!(f, "{}", d),
+                Value::Date(_) => write!(f, "CAST({} AS DATE)", quote_str(&v.to_text().unwrap())),
+                Value::Timestamp(_) => {
+                    write!(f, "CAST({} AS TIMESTAMP)", quote_str(&v.to_text().unwrap()))
+                }
+                Value::Interval(_) => {
+                    write!(f, "CAST({} AS INTERVAL)", quote_str(&v.to_text().unwrap()))
+                }
             },
             Expr::Column(c) => write!(f, "{}", quote_ident(c)),
             Expr::ColumnIdx(i) => write!(f, "#{}", i),
@@ -398,7 +408,7 @@ impl fmt::Display for Statement {
                         write!(f, ", ")?;
                     }
                     let ty = if c.auto_increment {
-                        "BIGSERIAL"
+                        "BIGSERIAL".to_string()
                     } else {
                         c.dtype.sql_name()
                     };

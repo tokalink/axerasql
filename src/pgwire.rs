@@ -229,7 +229,7 @@ fn row_description(cols: &[(String, DataType)], formats: &[i16]) -> Vec<u8> {
         b.extend_from_slice(&0i16.to_be_bytes()); // attr number
         b.extend_from_slice(&t.pg_oid().to_be_bytes());
         b.extend_from_slice(&t.pg_len().to_be_bytes());
-        b.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+        b.extend_from_slice(&t.pg_typmod().to_be_bytes()); // typmod
         b.extend_from_slice(&fmt_at(formats, i).to_be_bytes());
     }
     b
@@ -255,6 +255,19 @@ fn encode_value(b: &mut Vec<u8>, v: &Value, t: DataType, fmt: i16) {
             Value::Float(f) => put(&f.to_be_bytes()),
             Value::Bool(x) => put(&[*x as u8]),
             Value::Text(s) => put(s.as_bytes()),
+            Value::Decimal(d) => put(&crate::decimal::to_pg_binary(*d)),
+            Value::Date(d) => put(&(d - crate::datetime::PG_EPOCH_DAYS).to_be_bytes()),
+            Value::Timestamp(t) => put(
+                &(t - crate::datetime::PG_EPOCH_DAYS as i64 * crate::datetime::MICROS_PER_DAY)
+                    .to_be_bytes(),
+            ),
+            Value::Interval(iv) => {
+                let mut x = Vec::with_capacity(16);
+                x.extend_from_slice(&iv.micros.to_be_bytes());
+                x.extend_from_slice(&(iv.days as i32).to_be_bytes());
+                x.extend_from_slice(&(iv.months as i32).to_be_bytes());
+                put(&x)
+            }
             Value::Null => unreachable!(),
         }
     } else {
@@ -314,6 +327,33 @@ fn decode_param(raw: Option<&[u8]>, fmt: i16, t: DataType) -> Result<Value, DbEr
             },
             DataType::Bool => Value::Bool(raw.first().copied().unwrap_or(0) != 0),
             DataType::Text => Value::Text(String::from_utf8(raw.to_vec()).map_err(|_| bad())?),
+            DataType::Decimal(_) => Value::Decimal(crate::decimal::from_pg_binary(raw).ok_or_else(bad)?),
+            DataType::Date => match raw.len() {
+                4 => Value::Date(
+                    i32::from_be_bytes(raw.try_into().unwrap())
+                        .checked_add(crate::datetime::PG_EPOCH_DAYS)
+                        .ok_or_else(bad)?,
+                ),
+                _ => return Err(bad()),
+            },
+            DataType::Timestamp => match raw.len() {
+                8 => Value::Timestamp(
+                    i64::from_be_bytes(raw.try_into().unwrap())
+                        .checked_add(
+                            crate::datetime::PG_EPOCH_DAYS as i64 * crate::datetime::MICROS_PER_DAY,
+                        )
+                        .ok_or_else(bad)?,
+                ),
+                _ => return Err(bad()),
+            },
+            DataType::Interval => match raw.len() {
+                16 => Value::Interval(crate::datetime::Interval {
+                    micros: i64::from_be_bytes(raw[0..8].try_into().unwrap()),
+                    days: i32::from_be_bytes(raw[8..12].try_into().unwrap()) as i64,
+                    months: i32::from_be_bytes(raw[12..16].try_into().unwrap()) as i64,
+                }),
+                _ => return Err(bad()),
+            },
         });
     }
     let s = String::from_utf8(raw.to_vec()).map_err(|_| bad())?;

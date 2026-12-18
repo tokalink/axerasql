@@ -14,14 +14,10 @@ pub const DB_NAME: &str = "axerasql";
 const NS_PUBLIC: i64 = 2200;
 const TABLE_OID_BASE: i64 = 16384;
 
-fn type_info(t: DataType) -> (i64, &'static str, &'static str, i64) {
+fn type_info(t: DataType) -> (i64, &'static str, String, i64) {
     // (oid, typname, nama SQL, typlen)
-    match t {
-        DataType::Int => (20, "int8", "bigint", 8),
-        DataType::Float => (701, "float8", "double precision", 8),
-        DataType::Text => (25, "text", "text", -1),
-        DataType::Bool => (16, "bool", "boolean", 1),
-    }
+    let (typname, sqlname) = t.pg_name();
+    (t.pg_oid() as i64, typname, sqlname, t.pg_len() as i64)
 }
 
 fn text(s: &str) -> Value {
@@ -261,10 +257,10 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                         "atttypid" | "typid" | "type_oid" => Value::Int(toid),
                         "typname" | "udt_name" => text(typname),
                         "data_type" | "format_type" | "type" | "typename" | "full_type" => {
-                            text(sqlname)
+                            text(&sqlname)
                         }
                         "attlen" | "typlen" => Value::Int(typlen),
-                        "atttypmod" | "typmod" => Value::Int(-1),
+                        "atttypmod" | "typmod" => Value::Int(col.dtype.pg_typmod() as i64),
                         "attnotnull" | "notnull" => Value::Bool(col.not_null),
                         "is_nullable" => text(if col.not_null { "NO" } else { "YES" }),
                         "atthasdef" | "hasdefault" => Value::Bool(serial),
@@ -295,6 +291,10 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                 DataType::Float,
                 DataType::Text,
                 DataType::Bool,
+                DataType::Decimal(crate::decimal::FREE),
+                DataType::Date,
+                DataType::Timestamp,
+                DataType::Interval,
             ] {
                 let (oid, typname, _, typlen) = type_info(t);
                 emit(&|c| match c {
