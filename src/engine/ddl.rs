@@ -1,0 +1,778 @@
+//! Constraint (UNIQUE, CHECK, FOREIGN KEY, DEFAULT), CREATE TABLE, ALTER TABLE, TRUNCATE.
+
+use super::*;
+
+pub(super) fn col_err(name: &str) -> DbError {
+    DbError::new("42703", format!("kolom \"{}\" tidak ada", name))
+}
+
+fn dup_err(idx: &str, v: &Value) -> DbError {
+    DbError::new(
+        "23505",
+        format!("nilai duplikat melanggar UNIQUE \"{}\": {}", idx, v),
+    )
+}
+
+/// Nilai DEFAULT sebuah kolom (NULL bila tidak ada).
+pub(super) fn default_value(c: &Column) -> Result<Value, DbError> {
+    match &c.default {
+        None => Ok(Value::Null),
+        Some(e) => {
+            let v = eval(&bind(e, NO_COLUMNS)?, &[])?;
+            coerce(v, c.dtype).map_err(|m| data_err(format!("{} (DEFAULT kolom \"{}\")", m, c.name)))
+        }
+    }
+}
+
+/// `DEFAULT` di dalam VALUES (...) di-parse sebagai fungsi tanpa argumen bernama "default".
+pub(super) fn is_default_marker(e: &Expr) -> bool {
+    matches!(e, Expr::Function(n, a) if n == "default" && a.is_empty())
+}
+
+fn expr_mentions(e: &Expr, col: &str) -> bool {
+    let mut found = false;
+    e.visit(&mut |x| {
+        if matches!(x, Expr::Column(c) if c == col) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn rename_in_expr(e: &mut Expr, from: &str, to: &str) {
+    e.rewrite(&mut |x| {
+        if let Expr::Column(c) = x {
+            if c == from {
+                *c = to.to_string();
+            }
+        }
+    });
+}
+
+impl Table {
+    /// Ekspresi CHECK yang sudah di-bind ke kolom tabel.
+    pub(super) fn bound_checks(&self) -> Result<Vec<(String, Expr)>, DbError> {
+        self.checks
+            .iter()
+            .map(|(n, e)| Ok((n.clone(), bind(e, &self.columns)?)))
+            .collect()
+    }
+
+    pub(super) fn verify_checks(checks: &[(String, Expr)], row: &[Value]) -> Result<(), DbError> {
+        for (name, e) in checks {
+            if eval(e, row)?.truthy() == Some(false) {
+                return Err(DbError::new(
+                    "23514",
+                    format!("baris melanggar CHECK constraint \"{}\"", name),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_unique(&self) -> bool {
+        self.indexes.iter().any(|i| i.unique)
+    }
+
+    /// Pastikan baris baru tidak menduplikasi nilai pada index UNIQUE.
+    /// `skip`: slot yang sedang di-update di statement yang sama (nilai barunya ada di `rows`).
+    /// `changed`: hanya periksa kolom ini (None = semua).
+    pub(super) fn unique_check(
+        &self,
+        tx: TxId,
+        rows: &[&[Value]],
+        skip: &HashSet<usize>,
+        changed: Option<&[usize]>,
+    ) -> Result<(), DbError> {
+        for idx in self.indexes.iter().filter(|i| i.unique) {
+            if let Some(ch) = changed {
+                if !ch.contains(&idx.col) {
+                    continue;
+                }
+            }
+            let mut batch: HashSet<Key> = HashSet::new();
+            for row in rows {
+                let v = &row[idx.col];
+                if v.is_null() {
+                    continue; // NULL tidak dianggap sama (standar SQL)
+                }
+                let k = v.key();
+                if !batch.insert(k.clone()) {
+                    return Err(dup_err(&idx.name, v));
+                }
+                for (_, s) in idx.set.range((k.clone(), 0)..=(k.clone(), usize::MAX)) {
+                    if skip.contains(s) {
+                        continue;
+                    }
+                    if let Some(o) = self.conflict(*s, tx) {
+                        return Err(DbError::wait(o));
+                    }
+                    if matches!(&self.rows[*s], Some(r) if r[idx.col].key() == k) {
+                        return Err(dup_err(&idx.name, v));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apakah ada baris (terlihat oleh `tx`) dengan nilai `k` di kolom `col`?
+    /// Bila baris sedang berubah di transaksi lain dan hasilnya bergantung padanya: tunggu.
+    pub(super) fn key_exists(&self, tx: TxId, col: usize, v: &Value) -> Result<bool, DbError> {
+        let k = v.key();
+        let slots: Vec<usize> = if self.pk == Some(col) {
+            self.pk_index.get(&k).copied().into_iter().collect()
+        } else if let Some(idx) = self.indexes.iter().find(|i| i.col == col) {
+            idx.set
+                .range((k.clone(), 0)..=(k.clone(), usize::MAX))
+                .map(|(_, s)| *s)
+                .collect()
+        } else {
+            (0..self.rows.len()).collect()
+        };
+        let has = |r: Option<&[Value]>| matches!(r, Some(r) if r[col].key() == k);
+        let mut found = false;
+        for s in slots {
+            let vis = has(self.visible(s, tx));
+            let cur = has(self.rows[s].as_deref());
+            if vis && cur {
+                return Ok(true);
+            }
+            if vis != cur {
+                if let Some(o) = self.conflict(s, tx) {
+                    return Err(DbError::wait(o));
+                }
+                found |= vis;
+            }
+        }
+        Ok(found)
+    }
+
+    fn fk_columns(&self) -> impl Iterator<Item = (usize, &String, &String)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.references.as_ref().map(|(t, pc)| (i, t, pc)))
+    }
+
+    pub(super) fn has_fk(&self) -> bool {
+        self.columns.iter().any(|c| c.references.is_some())
+    }
+
+    fn clear_rows(&mut self) {
+        self.rows.clear();
+        self.rowids.clear();
+        self.live = 0;
+        self.dead = 0;
+        self.pk_index.clear();
+        for i in &mut self.indexes {
+            i.set.clear();
+        }
+        self.dirty.clear();
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.pk_index.clear();
+        for i in &mut self.indexes {
+            i.set.clear();
+        }
+        for s in 0..self.rows.len() {
+            if let Some(r) = self.rows[s].take() {
+                self.index_add(s, &r);
+                self.rows[s] = Some(r);
+            }
+        }
+        let dirty: Vec<(usize, Vec<Value>)> = self
+            .dirty
+            .iter()
+            .filter_map(|(s, (_, b))| b.clone().map(|b| (*s, b)))
+            .collect();
+        for (s, b) in dirty {
+            self.index_add(s, &b);
+        }
+    }
+
+    /// Terapkan perubahan ke setiap baris, termasuk versi-sebelum milik transaksi.
+    fn map_all_rows(
+        &mut self,
+        mut f: impl FnMut(&mut Vec<Value>) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        for r in self.rows.iter_mut().flatten() {
+            f(r)?;
+        }
+        for (_, b) in self.dirty.values_mut() {
+            if let Some(b) = b {
+                f(b)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Database {
+    fn table_or<'a>(&'a self, this: &'a Table, name: &str) -> Option<&'a Table> {
+        if this.name == name {
+            Some(this)
+        } else {
+            self.tables.get(name)
+        }
+    }
+
+    /// FOREIGN KEY sisi anak: nilai baru harus ada di tabel induk.
+    pub(super) fn fk_check_child(
+        &self,
+        tx: TxId,
+        t: &Table,
+        rows: &[&[Value]],
+        changed: Option<&[usize]>,
+    ) -> Result<(), DbError> {
+        for (ci, pt, pc) in t.fk_columns() {
+            if let Some(ch) = changed {
+                if !ch.contains(&ci) {
+                    continue;
+                }
+            }
+            let parent = self.table_or(t, pt).ok_or_else(|| no_table(pt))?;
+            let pci = parent.col_index(pc).ok_or_else(|| col_err(pc))?;
+            for row in rows {
+                let v = &row[ci];
+                if v.is_null() {
+                    continue;
+                }
+                // baris dari statement yang sama (self-reference) juga dihitung
+                if parent.name == t.name && rows.iter().any(|r| r[pci].key() == v.key()) {
+                    continue;
+                }
+                let v2 = coerce(v.clone(), parent.columns[pci].dtype).unwrap_or_else(|_| v.clone());
+                if !parent.key_exists(tx, pci, &v2)? {
+                    return Err(DbError::new(
+                        "23503",
+                        format!(
+                            "FOREIGN KEY dilanggar: {}.{} = {} tidak ada di {}.{}",
+                            t.name, t.columns[ci].name, v, pt, pc
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// FOREIGN KEY sisi induk: nilai yang dihapus/diubah tidak boleh masih dirujuk.
+    /// `skip`: slot `t` yang sedang dihapus/diubah di statement ini.
+    pub(super) fn fk_check_parent(
+        &self,
+        tx: TxId,
+        t: &Table,
+        old_rows: &[&[Value]],
+        skip: &HashSet<usize>,
+        changed: Option<&[usize]>,
+    ) -> Result<(), DbError> {
+        let others = self.tables.values().filter(|c| c.name != t.name);
+        for child in others.chain(std::iter::once(t)) {
+            let self_ref = std::ptr::eq(child, t);
+            for (ci, pt, pc) in child.fk_columns() {
+                if *pt != t.name {
+                    continue;
+                }
+                let Some(pci) = t.col_index(pc) else { continue };
+                if !changed.map_or(true, |ch| ch.contains(&pci)) {
+                    continue;
+                }
+                for row in old_rows {
+                    let v = &row[pci];
+                    if v.is_null() {
+                        continue;
+                    }
+                    let v2 = coerce(v.clone(), child.columns[ci].dtype).unwrap_or_else(|_| v.clone());
+                    let referenced = if self_ref {
+                        let k = v2.key();
+                        (0..t.rows.len()).any(|s| {
+                            !skip.contains(&s) && matches!(t.visible(s, tx), Some(r) if r[ci].key() == k)
+                        })
+                    } else {
+                        child.key_exists(tx, ci, &v2)?
+                    };
+                    if referenced {
+                        return Err(fk_parent_err(child, ci, v));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_referenced(&self, t: &Table) -> bool {
+        self.tables
+            .values()
+            .chain(std::iter::once(t))
+            .any(|c| c.columns.iter().any(|col| matches!(&col.references, Some((p, _)) if *p == t.name)))
+    }
+
+    // ----------------------------- CREATE TABLE -----------------------------
+
+    pub(super) fn create_table(
+        &mut self,
+        tx: TxId,
+        stmt: &Statement,
+    ) -> Result<QueryResult, DbError> {
+        let Statement::CreateTable { name, columns, checks, if_not_exists } = stmt else {
+            unreachable!()
+        };
+        if self.tables.contains_key(name) {
+            if *if_not_exists {
+                return Ok(QueryResult::command("CREATE TABLE"));
+            }
+            return Err(DbError::new("42P07", format!("tabel \"{}\" sudah ada", name)));
+        }
+        let mut seen = HashSet::new();
+        for c in columns {
+            if !seen.insert(&c.name) {
+                return Err(DbError::new(
+                    "42701",
+                    format!("kolom \"{}\" ditulis dua kali", c.name),
+                ));
+            }
+        }
+        let mut cols: Vec<Column> = Vec::with_capacity(columns.len());
+        for c in columns {
+            cols.push(Column {
+                name: c.name.clone(),
+                dtype: c.dtype,
+                not_null: c.not_null || c.primary_key,
+                primary_key: c.primary_key,
+                auto_increment: c.auto_increment,
+                default: c.default.clone(),
+                references: None,
+            });
+        }
+        let id = self.next_table_id;
+        let mut t = Table::new(id, name.clone(), cols);
+        for c in &t.columns {
+            default_value(c)?; // validasi DEFAULT
+        }
+        for c in columns {
+            if let Some(e) = &c.check {
+                t.checks.push((format!("{}_{}_check", name, c.name), e.clone()));
+            }
+        }
+        t.checks.extend(checks.iter().cloned());
+        t.bound_checks()?;
+        for c in columns.iter().filter(|c| c.unique && !c.primary_key) {
+            let col = t.col_index(&c.name).unwrap();
+            t.indexes.push(Index {
+                name: format!("{}_{}_key", name, c.name),
+                col,
+                set: BTreeSet::new(),
+                unique: true,
+            });
+        }
+        for c in columns {
+            if let Some((pt, pc)) = &c.references {
+                let ci = t.col_index(&c.name).unwrap();
+                self.add_foreign_key(&mut t, ci, pt, pc.as_deref())?;
+            }
+        }
+        self.next_table_id += 1;
+        self.tables.insert(name.clone(), t);
+        self.log_ddl(tx, stmt, Undo::CreateTable(id, name.clone()));
+        Ok(QueryResult::command("CREATE TABLE"))
+    }
+
+    /// Pasang FOREIGN KEY di kolom `ci` dan buat index untuknya (agar cek induk cepat).
+    fn add_foreign_key(
+        &self,
+        t: &mut Table,
+        ci: usize,
+        pt: &str,
+        pc: Option<&str>,
+    ) -> Result<(), DbError> {
+        let parent = if pt == t.name { &*t } else { self.tables.get(pt).ok_or_else(|| no_table(pt))? };
+        let pci = match pc {
+            Some(pc) => parent.col_index(pc).ok_or_else(|| col_err(pc))?,
+            None => parent.pk.ok_or_else(|| {
+                DbError::new("42830", format!("tabel \"{}\" tidak punya PRIMARY KEY untuk dirujuk", pt))
+            })?,
+        };
+        let ok = parent.pk == Some(pci) || parent.indexes.iter().any(|i| i.unique && i.col == pci);
+        if !ok {
+            return Err(DbError::new(
+                "42830",
+                format!(
+                    "kolom {}.{} yang dirujuk harus PRIMARY KEY atau UNIQUE",
+                    pt, parent.columns[pci].name
+                ),
+            ));
+        }
+        let (pdt, pname) = (parent.columns[pci].dtype, parent.columns[pci].name.clone());
+        let cdt = t.columns[ci].dtype;
+        let compatible = pdt == cdt
+            || (pdt.is_numeric() && cdt.is_numeric())
+            || matches!((pdt, cdt), (DataType::Decimal(_), DataType::Decimal(_)));
+        if !compatible {
+            return Err(DbError::new(
+                "42804",
+                format!("tipe kolom FOREIGN KEY \"{}\" tidak cocok dengan induknya", t.columns[ci].name),
+            ));
+        }
+        t.columns[ci].references = Some((pt.to_string(), pname));
+        if t.pk != Some(ci) && !t.indexes.iter().any(|i| i.col == ci) {
+            let mut idx = Index {
+                name: format!("{}_{}_fkey_idx", t.name, t.columns[ci].name),
+                col: ci,
+                set: BTreeSet::new(),
+                unique: false,
+            };
+            for (s, r) in t.rows.iter().enumerate() {
+                if let Some(r) = r {
+                    idx.set.insert((r[ci].key(), s));
+                }
+            }
+            for (s, (_, b)) in &t.dirty {
+                if let Some(b) = b {
+                    idx.set.insert((b[ci].key(), *s));
+                }
+            }
+            t.indexes.push(idx);
+        }
+        Ok(())
+    }
+
+    /// Validasi seluruh baris yang ada terhadap FOREIGN KEY kolom `ci`.
+    fn validate_fk_rows(&self, tx: TxId, t: &Table, ci: usize) -> Result<(), DbError> {
+        let rows: Vec<&[Value]> = (0..t.rows.len()).filter_map(|s| t.visible(s, tx)).collect();
+        self.fk_check_child(tx, t, &rows, Some(&[ci]))
+    }
+
+    pub(super) fn referenced_by(&self, table: &str) -> Option<String> {
+        self.tables
+            .values()
+            .filter(|c| c.name != table)
+            .find(|c| c.columns.iter().any(|col| matches!(&col.references, Some((t, _)) if t == table)))
+            .map(|c| c.name.clone())
+    }
+
+    // ------------------------------- TRUNCATE -------------------------------
+
+    pub(super) fn truncate(&mut self, tx: TxId, stmt: &Statement, name: &str) -> Result<QueryResult, DbError> {
+        let t = self.tables.get(name).ok_or_else(|| no_table(name))?;
+        if let Some(o) = t.other_owner(tx) {
+            return Err(DbError::wait(o));
+        }
+        if let Some(child) = self.referenced_by(name) {
+            if self.tables[&child].live > 0 {
+                return Err(DbError::new(
+                    "0A000",
+                    format!("tabel \"{}\" dirujuk FOREIGN KEY dari \"{}\"; kosongkan tabel anak dulu", name, child),
+                ));
+            }
+        }
+        let t = self.tables.get_mut(name).unwrap();
+        let old = Box::new(t.clone());
+        t.clear_rows();
+        // baris milik transaksi ini yang tercatat di touched tidak lagi relevan
+        self.log_ddl(tx, stmt, Undo::RestoreTable { current: name.to_string(), old });
+        Ok(QueryResult::command("TRUNCATE TABLE"))
+    }
+
+    // ------------------------------ ALTER TABLE ------------------------------
+
+    pub(super) fn alter_table(
+        &mut self,
+        tx: TxId,
+        stmt: &Statement,
+        table: &str,
+        action: &AlterAction,
+    ) -> Result<QueryResult, DbError> {
+        {
+            let t = self.tables.get(table).ok_or_else(|| no_table(table))?;
+            if let Some(o) = t.other_owner(tx) {
+                return Err(DbError::wait(o));
+            }
+        }
+        let mut t = self.tables.remove(table).unwrap();
+        let old = Box::new(t.clone());
+        match self.apply_alter(tx, &mut t, action) {
+            Ok(()) => {
+                let current = t.name.clone();
+                self.tables.insert(current.clone(), t);
+                self.log_ddl(tx, stmt, Undo::RestoreTable { current, old });
+                Ok(QueryResult::command("ALTER TABLE"))
+            }
+            Err(e) => {
+                self.tables.insert(old.name.clone(), *old);
+                Err(e)
+            }
+        }
+    }
+
+    fn apply_alter(&mut self, tx: TxId, t: &mut Table, action: &AlterAction) -> Result<(), DbError> {
+        match action {
+            AlterAction::AddColumn(def, if_not_exists) => {
+                if t.col_index(&def.name).is_some() {
+                    if *if_not_exists {
+                        return Ok(());
+                    }
+                    return Err(DbError::new("42701", format!("kolom \"{}\" sudah ada", def.name)));
+                }
+                if def.primary_key && t.pk.is_some() {
+                    return Err(DbError::new("42P16", "tabel sudah punya PRIMARY KEY"));
+                }
+                let col = Column {
+                    name: def.name.clone(),
+                    dtype: def.dtype,
+                    not_null: def.not_null || def.primary_key,
+                    primary_key: def.primary_key,
+                    auto_increment: def.auto_increment,
+                    default: def.default.clone(),
+                    references: None,
+                };
+                let dv = default_value(&col)?;
+                if col.not_null && dv.is_null() && !col.auto_increment && t.live > 0 {
+                    return Err(DbError::new(
+                        "23502",
+                        format!("kolom \"{}\" NOT NULL butuh DEFAULT karena tabel sudah berisi", col.name),
+                    ));
+                }
+                let auto = col.auto_increment;
+                let mut serial = 1i64;
+                t.map_all_rows(|r| {
+                    if auto {
+                        r.push(Value::Int(serial));
+                        serial += 1;
+                    } else {
+                        r.push(dv.clone());
+                    }
+                    Ok(())
+                })?;
+                if auto {
+                    t.next_serial = serial;
+                }
+                let ci = t.columns.len();
+                t.columns.push(col);
+                if def.primary_key {
+                    t.pk = Some(ci);
+                    t.columns[ci].primary_key = true;
+                    t.rebuild_indexes();
+                    let rows: Vec<&[Value]> = t.rows.iter().flatten().map(|r| &r[..]).collect();
+                    let mut seen = HashSet::new();
+                    for r in rows {
+                        if !seen.insert(r[ci].key()) {
+                            return Err(dup_err("primary key", &r[ci]));
+                        }
+                    }
+                }
+                if let Some(e) = &def.check {
+                    t.checks.push((format!("{}_{}_check", t.name, def.name), e.clone()));
+                    self.validate_checks(tx, t)?;
+                }
+                if def.unique {
+                    self.add_unique_index(tx, t, None, &def.name)?;
+                }
+                if let Some((pt, pc)) = &def.references {
+                    self.add_foreign_key(t, ci, pt, pc.as_deref())?;
+                    self.validate_fk_rows(tx, t, ci)?;
+                }
+            }
+            AlterAction::DropColumn(name, if_exists) => {
+                let Some(ci) = t.col_index(name) else {
+                    if *if_exists {
+                        return Ok(());
+                    }
+                    return Err(col_err(name));
+                };
+                if t.columns.len() == 1 {
+                    return Err(DbError::new("0A000", "tidak bisa menghapus satu-satunya kolom"));
+                }
+                if let Some(child) = self.tables.values().find(|c| {
+                    c.columns.iter().any(|col| col.references.as_ref() == Some(&(t.name.clone(), name.clone())))
+                }) {
+                    return Err(DbError::new(
+                        "2BP01",
+                        format!("kolom \"{}\" dirujuk FOREIGN KEY dari tabel \"{}\"", name, child.name),
+                    ));
+                }
+                t.map_all_rows(|r| {
+                    r.remove(ci);
+                    Ok(())
+                })?;
+                t.columns.remove(ci);
+                t.indexes.retain(|i| i.col != ci);
+                for i in &mut t.indexes {
+                    if i.col > ci {
+                        i.col -= 1;
+                    }
+                }
+                t.pk = match t.pk {
+                    Some(p) if p == ci => None,
+                    Some(p) if p > ci => Some(p - 1),
+                    p => p,
+                };
+                t.checks.retain(|(_, e)| !expr_mentions(e, name));
+                t.rebuild_indexes();
+            }
+            AlterAction::RenameColumn(from, to) => {
+                let ci = t.col_index(from).ok_or_else(|| col_err(from))?;
+                if t.col_index(to).is_some() {
+                    return Err(DbError::new("42701", format!("kolom \"{}\" sudah ada", to)));
+                }
+                t.columns[ci].name = to.clone();
+                for (_, e) in &mut t.checks {
+                    rename_in_expr(e, from, to);
+                }
+                let tname = t.name.clone();
+                for c in self.tables.values_mut() {
+                    for col in &mut c.columns {
+                        if let Some((pt, pc)) = &mut col.references {
+                            if *pt == tname && pc == from {
+                                *pc = to.clone();
+                            }
+                        }
+                    }
+                }
+                for col in &mut t.columns {
+                    if let Some((pt, pc)) = &mut col.references {
+                        if *pt == tname && pc == from {
+                            *pc = to.clone();
+                        }
+                    }
+                }
+            }
+            AlterAction::RenameTable(new) => {
+                if self.tables.contains_key(new) {
+                    return Err(DbError::new("42P07", format!("tabel \"{}\" sudah ada", new)));
+                }
+                let oldname = std::mem::replace(&mut t.name, new.clone());
+                for c in self.tables.values_mut().map(|c| &mut c.columns).chain(std::iter::once(&mut t.columns)) {
+                    for col in c.iter_mut() {
+                        if let Some((pt, _)) = &mut col.references {
+                            if *pt == oldname {
+                                *pt = new.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            AlterAction::SetDefault(c, e) => {
+                let ci = t.col_index(c).ok_or_else(|| col_err(c))?;
+                t.columns[ci].default = e.clone();
+                default_value(&t.columns[ci])?;
+            }
+            AlterAction::SetNotNull(c, nn) => {
+                let ci = t.col_index(c).ok_or_else(|| col_err(c))?;
+                if *nn {
+                    if t.rows.iter().flatten().any(|r| r[ci].is_null()) {
+                        return Err(DbError::new(
+                            "23502",
+                            format!("kolom \"{}\" masih berisi NULL", c),
+                        ));
+                    }
+                } else if t.columns[ci].primary_key {
+                    return Err(DbError::new("42P16", "kolom PRIMARY KEY harus NOT NULL"));
+                }
+                t.columns[ci].not_null = *nn;
+            }
+            AlterAction::AlterType(c, dt) => {
+                let ci = t.col_index(c).ok_or_else(|| col_err(c))?;
+                let dt = *dt;
+                let cname = c.clone();
+                t.map_all_rows(|r| {
+                    let v = std::mem::replace(&mut r[ci], Value::Null);
+                    r[ci] = coerce(v, dt).map_err(|m| data_err(format!("{} (kolom \"{}\")", m, cname)))?;
+                    Ok(())
+                })?;
+                t.columns[ci].dtype = dt;
+                if t.columns[ci].auto_increment && dt != DataType::Int {
+                    t.columns[ci].auto_increment = false;
+                }
+                t.rebuild_indexes();
+                // UNIQUE/PK bisa jadi bentrok setelah konversi (mis. 1.4 dan 1.2 -> 1)
+                if t.pk == Some(ci) || t.indexes.iter().any(|i| i.unique && i.col == ci) {
+                    let mut seen = HashSet::new();
+                    for r in t.rows.iter().flatten() {
+                        if !r[ci].is_null() && !seen.insert(r[ci].key()) {
+                            return Err(dup_err(&cname, &r[ci]));
+                        }
+                    }
+                }
+            }
+            AlterAction::AddCheck(name, e) => {
+                let n = name.clone().unwrap_or_else(|| format!("{}_check{}", t.name, t.checks.len() + 1));
+                if t.checks.iter().any(|(x, _)| *x == n) {
+                    return Err(DbError::new("42710", format!("constraint \"{}\" sudah ada", n)));
+                }
+                t.checks.push((n, e.clone()));
+                self.validate_checks(tx, t)?;
+            }
+            AlterAction::AddUnique(name, c) => {
+                self.add_unique_index(tx, t, name.clone(), c)?;
+            }
+            AlterAction::AddForeignKey(c, pt, pc) => {
+                let ci = t.col_index(c).ok_or_else(|| col_err(c))?;
+                self.add_foreign_key(t, ci, pt, pc.as_deref())?;
+                self.validate_fk_rows(tx, t, ci)?;
+            }
+            AlterAction::DropConstraint(name, if_exists) => {
+                let before = (t.checks.len(), t.indexes.len());
+                t.checks.retain(|(n, _)| n != name);
+                if let Some(p) = t.indexes.iter().position(|i| i.unique && i.name == *name) {
+                    t.indexes.remove(p);
+                }
+                let mut fk_dropped = false;
+                for col in &mut t.columns {
+                    if col.references.is_some() && format!("{}_{}_fkey", t.name, col.name) == *name {
+                        col.references = None;
+                        fk_dropped = true;
+                    }
+                }
+                if before == (t.checks.len(), t.indexes.len()) && !fk_dropped && !*if_exists {
+                    return Err(DbError::new("42704", format!("constraint \"{}\" tidak ada", name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_checks(&self, tx: TxId, t: &Table) -> Result<(), DbError> {
+        let checks = t.bound_checks()?;
+        for s in 0..t.rows.len() {
+            if let Some(r) = t.visible(s, tx) {
+                Table::verify_checks(&checks, r)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_unique_index(
+        &self,
+        _tx: TxId,
+        t: &mut Table,
+        name: Option<String>,
+        col: &str,
+    ) -> Result<(), DbError> {
+        let ci = t.col_index(col).ok_or_else(|| col_err(col))?;
+        let name = name.unwrap_or_else(|| format!("{}_{}_key", t.name, col));
+        if self.tables.values().chain(std::iter::once(&*t)).any(|x| x.indexes.iter().any(|i| i.name == name)) {
+            return Err(DbError::new("42P07", format!("index \"{}\" sudah ada", name)));
+        }
+        let mut seen = HashSet::new();
+        for r in t.rows.iter().flatten() {
+            if !r[ci].is_null() && !seen.insert(r[ci].key()) {
+                return Err(dup_err(&name, &r[ci]));
+            }
+        }
+        t.indexes.push(Index { name, col: ci, set: BTreeSet::new(), unique: true });
+        t.rebuild_indexes();
+        Ok(())
+    }
+}
+
+fn fk_parent_err(child: &Table, ci: usize, v: &Value) -> DbError {
+    DbError::new(
+        "23503",
+        format!(
+            "FOREIGN KEY dilanggar: nilai {} masih dirujuk oleh {}.{}",
+            v, child.name, child.columns[ci].name
+        ),
+    )
+}

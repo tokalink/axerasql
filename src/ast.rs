@@ -138,6 +138,72 @@ pub struct ColumnDef {
     pub not_null: bool,
     pub primary_key: bool,
     pub auto_increment: bool,
+    pub unique: bool,
+    pub default: Option<Expr>,
+    pub check: Option<Expr>,
+    /// FOREIGN KEY: (tabel induk, kolom induk; None = primary key induk)
+    pub references: Option<(String, Option<String>)>,
+}
+
+impl ColumnDef {
+    pub fn new(name: String, dtype: DataType) -> ColumnDef {
+        ColumnDef {
+            name,
+            dtype,
+            not_null: false,
+            primary_key: false,
+            auto_increment: false,
+            unique: false,
+            default: None,
+            check: None,
+            references: None,
+        }
+    }
+}
+
+impl fmt::Display for ColumnDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = self;
+        let ty = if c.auto_increment { "BIGSERIAL".to_string() } else { c.dtype.sql_name() };
+        write!(f, "{} {}", quote_ident(&c.name), ty)?;
+        if c.not_null && !c.primary_key {
+            write!(f, " NOT NULL")?;
+        }
+        if c.primary_key {
+            write!(f, " PRIMARY KEY")?;
+        }
+        if c.unique {
+            write!(f, " UNIQUE")?;
+        }
+        if let Some(d) = &c.default {
+            write!(f, " DEFAULT {}", d)?;
+        }
+        if let Some(ch) = &c.check {
+            write!(f, " CHECK ({})", ch)?;
+        }
+        if let Some((t, col)) = &c.references {
+            write!(f, " REFERENCES {}", quote_ident(t))?;
+            if let Some(col) = col {
+                write!(f, " ({})", quote_ident(col))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterAction {
+    AddColumn(ColumnDef, bool),
+    DropColumn(String, bool),
+    RenameColumn(String, String),
+    RenameTable(String),
+    SetDefault(String, Option<Expr>),
+    SetNotNull(String, bool),
+    AlterType(String, DataType),
+    AddCheck(Option<String>, Expr),
+    AddUnique(Option<String>, String),
+    AddForeignKey(String, String, Option<String>),
+    DropConstraint(String, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +235,8 @@ pub enum Statement {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        /// CHECK tingkat tabel: (nama constraint, ekspresi)
+        checks: Vec<(String, Expr)>,
         if_not_exists: bool,
     },
     DropTable {
@@ -180,7 +248,13 @@ pub enum Statement {
         table: String,
         column: String,
         if_not_exists: bool,
+        unique: bool,
     },
+    AlterTable {
+        table: String,
+        action: AlterAction,
+    },
+    Truncate(String),
     DropIndex {
         name: String,
         if_exists: bool,
@@ -401,36 +475,76 @@ impl fmt::Display for Statement {
     /// Hanya statement yang mengubah data yang perlu dikonversi (untuk WAL).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Statement::CreateTable { name, columns, .. } => {
+            Statement::CreateTable { name, columns, checks, .. } => {
                 write!(f, "CREATE TABLE {} (", quote_ident(name))?;
                 for (i, c) in columns.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    let ty = if c.auto_increment {
-                        "BIGSERIAL".to_string()
-                    } else {
-                        c.dtype.sql_name()
-                    };
-                    write!(f, "{} {}", quote_ident(&c.name), ty)?;
-                    if c.not_null && !c.primary_key {
-                        write!(f, " NOT NULL")?;
-                    }
-                    if c.primary_key {
-                        write!(f, " PRIMARY KEY")?;
-                    }
+                    write!(f, "{}", c)?;
+                }
+                for (n, e) in checks {
+                    write!(f, ", CONSTRAINT {} CHECK ({})", quote_ident(n), e)?;
                 }
                 write!(f, ")")
+            }
+            Statement::Truncate(t) => write!(f, "TRUNCATE {}", quote_ident(t)),
+            Statement::AlterTable { table, action } => {
+                write!(f, "ALTER TABLE {} ", quote_ident(table))?;
+                match action {
+                    AlterAction::AddColumn(c, _) => write!(f, "ADD COLUMN {}", c),
+                    AlterAction::DropColumn(c, _) => write!(f, "DROP COLUMN {}", quote_ident(c)),
+                    AlterAction::RenameColumn(a, b) => {
+                        write!(f, "RENAME COLUMN {} TO {}", quote_ident(a), quote_ident(b))
+                    }
+                    AlterAction::RenameTable(n) => write!(f, "RENAME TO {}", quote_ident(n)),
+                    AlterAction::SetDefault(c, Some(e)) => {
+                        write!(f, "ALTER COLUMN {} SET DEFAULT {}", quote_ident(c), e)
+                    }
+                    AlterAction::SetDefault(c, None) => {
+                        write!(f, "ALTER COLUMN {} DROP DEFAULT", quote_ident(c))
+                    }
+                    AlterAction::SetNotNull(c, nn) => write!(
+                        f,
+                        "ALTER COLUMN {} {} NOT NULL",
+                        quote_ident(c),
+                        if *nn { "SET" } else { "DROP" }
+                    ),
+                    AlterAction::AlterType(c, t) => {
+                        write!(f, "ALTER COLUMN {} TYPE {}", quote_ident(c), t.sql_name())
+                    }
+                    AlterAction::AddCheck(n, e) => match n {
+                        Some(n) => write!(f, "ADD CONSTRAINT {} CHECK ({})", quote_ident(n), e),
+                        None => write!(f, "ADD CHECK ({})", e),
+                    },
+                    AlterAction::AddUnique(n, c) => match n {
+                        Some(n) => write!(f, "ADD CONSTRAINT {} UNIQUE ({})", quote_ident(n), quote_ident(c)),
+                        None => write!(f, "ADD UNIQUE ({})", quote_ident(c)),
+                    },
+                    AlterAction::AddForeignKey(c, t, pc) => {
+                        write!(f, "ADD FOREIGN KEY ({}) REFERENCES {}", quote_ident(c), quote_ident(t))?;
+                        if let Some(pc) = pc {
+                            write!(f, " ({})", quote_ident(pc))?;
+                        }
+                        Ok(())
+                    }
+                    AlterAction::DropConstraint(n, _) => {
+                        write!(f, "DROP CONSTRAINT {}", quote_ident(n))
+                    }
+                }
             }
             Statement::DropTable { name, .. } => write!(f, "DROP TABLE {}", quote_ident(name)),
             Statement::CreateIndex {
                 name,
                 table,
                 column,
-                ..
+                unique,
+                if_not_exists,
             } => write!(
                 f,
-                "CREATE INDEX {} ON {} ({})",
+                "CREATE {}INDEX {}{} ON {} ({})",
+                if *unique { "UNIQUE " } else { "" },
+                if *if_not_exists { "IF NOT EXISTS " } else { "" },
                 quote_ident(name),
                 quote_ident(table),
                 quote_ident(column)

@@ -263,11 +263,13 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                         "atttypmod" | "typmod" => Value::Int(col.dtype.pg_typmod() as i64),
                         "attnotnull" | "notnull" => Value::Bool(col.not_null),
                         "is_nullable" => text(if col.not_null { "NO" } else { "YES" }),
-                        "atthasdef" | "hasdefault" => Value::Bool(serial),
+                        "atthasdef" | "hasdefault" => Value::Bool(serial || col.default.is_some()),
                         "column_default" | "adsrc" | "default_value" | "defaultvalue"
                         | "pg_get_expr" => {
                             if serial {
                                 text(&format!("nextval('{}_{}_seq'::regclass)", t.name, col.name))
+                            } else if let Some(d) = &col.default {
+                                text(&d.to_string())
                             } else {
                                 Value::Null
                             }

@@ -21,6 +21,8 @@ use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
+mod ddl;
+
 pub type TxId = u64;
 
 // ---------------------------------------------------------------------------
@@ -97,15 +99,38 @@ pub struct Column {
     pub not_null: bool,
     pub primary_key: bool,
     pub auto_increment: bool,
+    /// Ekspresi DEFAULT (belum di-bind; dievaluasi tanpa kolom).
+    pub default: Option<Expr>,
+    /// FOREIGN KEY: (tabel induk, kolom induk).
+    pub references: Option<(String, String)>,
+}
+
+impl Column {
+    pub fn to_def(&self) -> ColumnDef {
+        ColumnDef {
+            name: self.name.clone(),
+            dtype: self.dtype,
+            not_null: self.not_null,
+            primary_key: self.primary_key,
+            auto_increment: self.auto_increment,
+            unique: false,
+            default: self.default.clone(),
+            check: None,
+            references: self.references.clone().map(|(t, c)| (t, Some(c))),
+        }
+    }
 }
 
 /// Index sekunder berbasis B-Tree: mendukung pencarian = dan rentang (<, >, BETWEEN).
+#[derive(Clone)]
 pub(crate) struct Index {
     name: String,
     col: usize,
     set: BTreeSet<(Key, usize)>,
+    unique: bool,
 }
 
+#[derive(Clone)]
 pub struct Table {
     id: u64,
     pub name: String,
@@ -124,6 +149,8 @@ pub struct Table {
     next_serial: i64,
     /// Baris yang sedang diubah transaksi: slot -> (pemilik, versi sebelum transaksi).
     dirty: HashMap<usize, (TxId, Option<Vec<Value>>)>,
+    /// CHECK constraint: (nama, ekspresi belum di-bind).
+    checks: Vec<(String, Expr)>,
 }
 
 enum Access {
@@ -148,6 +175,7 @@ impl Table {
             indexes: Vec::new(),
             next_serial: 1,
             dirty: HashMap::new(),
+            checks: Vec::new(),
         }
     }
 
@@ -619,6 +647,8 @@ enum Undo {
     DropTable(Table),
     CreateIndex { table: String, name: String },
     DropIndex { table: String, index: Index },
+    /// Kembalikan seluruh tabel ke salinan sebelum ALTER/TRUNCATE.
+    RestoreTable { current: String, old: Box<Table> },
 }
 
 #[derive(Default)]
@@ -855,6 +885,10 @@ impl Database {
                         tb.indexes.push(index);
                     }
                 }
+                Undo::RestoreTable { current, old } => {
+                    self.tables.remove(&current);
+                    self.tables.insert(old.name.clone(), *old);
+                }
             }
         }
         let mut cur: Option<(u64, String)> = None;
@@ -943,46 +977,9 @@ impl Database {
 
     fn execute_write(&mut self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
         match stmt {
-            Statement::CreateTable {
-                name,
-                columns,
-                if_not_exists,
-            } => {
-                if self.tables.contains_key(name) {
-                    if *if_not_exists {
-                        return Ok(QueryResult::command("CREATE TABLE"));
-                    }
-                    return Err(DbError::new(
-                        "42P07",
-                        format!("tabel \"{}\" sudah ada", name),
-                    ));
-                }
-                let mut seen = HashSet::new();
-                for c in columns {
-                    if !seen.insert(&c.name) {
-                        return Err(DbError::new(
-                            "42701",
-                            format!("kolom \"{}\" ditulis dua kali", c.name),
-                        ));
-                    }
-                }
-                let cols = columns
-                    .iter()
-                    .map(|c| Column {
-                        name: c.name.clone(),
-                        dtype: c.dtype,
-                        not_null: c.not_null || c.primary_key,
-                        primary_key: c.primary_key,
-                        auto_increment: c.auto_increment,
-                    })
-                    .collect();
-                let id = self.next_table_id;
-                self.next_table_id += 1;
-                self.tables
-                    .insert(name.clone(), Table::new(id, name.clone(), cols));
-                self.log_ddl(tx, stmt, Undo::CreateTable(id, name.clone()));
-                Ok(QueryResult::command("CREATE TABLE"))
-            }
+            Statement::CreateTable { .. } => self.create_table(tx, stmt),
+            Statement::Truncate(name) => self.truncate(tx, stmt, name),
+            Statement::AlterTable { table, action } => self.alter_table(tx, stmt, table, action),
             Statement::DropTable { name, if_exists } => {
                 match self.tables.get(name) {
                     None if *if_exists => return Ok(QueryResult::command("DROP TABLE")),
@@ -993,6 +990,12 @@ impl Database {
                         }
                     }
                 }
+                if let Some(child) = self.referenced_by(name) {
+                    return Err(DbError::new(
+                        "2BP01",
+                        format!("tabel \"{}\" dirujuk FOREIGN KEY dari tabel \"{}\"; hapus tabel itu dulu", name, child),
+                    ));
+                }
                 let t = self.tables.remove(name).unwrap();
                 self.log_ddl(tx, stmt, Undo::DropTable(t));
                 Ok(QueryResult::command("DROP TABLE"))
@@ -1002,6 +1005,7 @@ impl Database {
                 table,
                 column,
                 if_not_exists,
+                unique,
             } => {
                 if self
                     .tables
@@ -1034,10 +1038,22 @@ impl Database {
                         set.insert((b[col].key(), *s));
                     }
                 }
+                if *unique {
+                    let mut seen = HashSet::new();
+                    for r in t.rows.iter().flatten() {
+                        if !r[col].is_null() && !seen.insert(r[col].key()) {
+                            return Err(DbError::new(
+                                "23505",
+                                format!("tidak bisa membuat UNIQUE index \"{}\": nilai {} duplikat", name, r[col]),
+                            ));
+                        }
+                    }
+                }
                 t.indexes.push(Index {
                     name: name.clone(),
                     col,
                     set,
+                    unique: *unique,
                 });
                 self.log_ddl(
                     tx,
@@ -1085,33 +1101,19 @@ impl Database {
                 columns,
                 rows,
                 returning,
-            } => self.exec_insert(tx, table, columns, rows, returning),
+            } => self.with_table(table, |db, t| db.exec_insert(tx, t, columns, rows, returning)),
             Statement::Update {
                 table,
                 assignments,
                 filter,
             } => {
-                let n = self.exec_update(tx, table, assignments, filter.as_ref())?;
+                let n = self.with_table(table, |db, t| {
+                    db.exec_update(tx, t, assignments, filter.as_ref())
+                })?;
                 Ok(QueryResult::command(format!("UPDATE {}", n)))
             }
             Statement::Delete { table, filter } => {
-                let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
-                let filter = filter.as_ref().map(|f| bind(f, &t.columns)).transpose()?;
-                let mut slots = Vec::new();
-                t.for_each_match(tx, filter.as_ref(), |s, _| {
-                    if let Some(o) = t.conflict(s, tx) {
-                        return Err(DbError::wait(o));
-                    }
-                    slots.push(s);
-                    Ok(true)
-                })?;
-                let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
-                for &s in &slots {
-                    if t.tx_delete(tx, s) {
-                        txn.touched.push((t.id, s));
-                    }
-                }
-                Ok(QueryResult::command(format!("DELETE {}", slots.len())))
+                self.with_table(table, |db, t| db.exec_delete(tx, t, filter.as_ref()))
             }
             other => Err(DbError::new(
                 "0A000",
@@ -1290,15 +1292,51 @@ impl Database {
 
     // ------------------------------- INSERT -------------------------------
 
+    /// Ambil tabel keluar dari katalog selama statement berjalan, agar tabel lain
+    /// (untuk cek FOREIGN KEY) tetap bisa dibaca. Selalu dikembalikan.
+    fn with_table<R>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut Database, &mut Table) -> Result<R, DbError>,
+    ) -> Result<R, DbError> {
+        let (key, mut t) = self.tables.remove_entry(name).ok_or_else(|| no_table(name))?;
+        let r = f(self, &mut t);
+        self.tables.insert(key, t);
+        r
+    }
+
+    fn exec_delete(&mut self, tx: TxId, t: &mut Table, filter: Option<&Expr>) -> Result<QueryResult, DbError> {
+        let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
+        let mut slots = Vec::new();
+        t.for_each_match(tx, filter.as_ref(), |s, _| {
+            if let Some(o) = t.conflict(s, tx) {
+                return Err(DbError::wait(o));
+            }
+            slots.push(s);
+            Ok(true)
+        })?;
+        if self.is_referenced(t) {
+            let skip: HashSet<usize> = slots.iter().copied().collect();
+            let old: Vec<&[Value]> = slots.iter().filter_map(|s| t.rows[*s].as_deref()).collect();
+            self.fk_check_parent(tx, t, &old, &skip, None)?;
+        }
+        let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
+        for &s in &slots {
+            if t.tx_delete(tx, s) {
+                txn.touched.push((t.id, s));
+            }
+        }
+        Ok(QueryResult::command(format!("DELETE {}", slots.len())))
+    }
+
     fn exec_insert(
         &mut self,
         tx: TxId,
-        table: &str,
+        t: &mut Table,
         columns: &Option<Vec<String>>,
         rows: &[Vec<Expr>],
         returning: &[SelectItem],
     ) -> Result<QueryResult, DbError> {
-        let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
         let ncols = t.columns.len();
         let targets: Vec<usize> = match columns {
             Some(cs) => {
@@ -1322,6 +1360,14 @@ impl Database {
         let mut serial = t.next_serial;
         let mut batch_keys: HashSet<Key> = HashSet::new();
         let mut new_rows = Vec::with_capacity(rows.len());
+        // nilai DEFAULT untuk kolom yang tidak disebut (volatile seperti now() dihitung sekali per statement)
+        let mut defaults = vec![Value::Null; ncols];
+        for (ci, c) in t.columns.iter().enumerate() {
+            if c.default.is_some() && !targets.contains(&ci) {
+                defaults[ci] = ddl::default_value(c)?;
+            }
+        }
+        let checks = t.bound_checks()?;
         for r in rows {
             if r.len() > targets.len() || (columns.is_some() && r.len() != targets.len()) {
                 return Err(DbError::new(
@@ -1329,10 +1375,11 @@ impl Database {
                     "jumlah nilai tidak sama dengan jumlah kolom",
                 ));
             }
-            let mut row = vec![Value::Null; ncols];
+            let mut row = defaults.clone();
             for (e, &ci) in r.iter().zip(&targets) {
                 let v = match e {
                     Expr::Literal(v) => v.clone(),
+                    e if ddl::is_default_marker(e) => ddl::default_value(&t.columns[ci])?,
                     e => eval(&bind(e, NO_COLUMNS)?, &[])?,
                 };
                 row[ci] = coerce(v, t.columns[ci].dtype)
@@ -1376,7 +1423,15 @@ impl Database {
                     ));
                 }
             }
+            Table::verify_checks(&checks, &row)?;
             new_rows.push(row);
+        }
+        if t.has_unique() || t.has_fk() {
+            let refs: Vec<&[Value]> = new_rows.iter().map(|r| &r[..]).collect();
+            t.unique_check(tx, &refs, &HashSet::new(), None)?;
+            if t.has_fk() {
+                self.fk_check_child(tx, t, &refs, None)?;
+            }
         }
         // seperti sequence PostgreSQL: nilai SERIAL tidak dikembalikan saat ROLLBACK
         t.next_serial = serial;
@@ -1413,19 +1468,24 @@ impl Database {
     fn exec_update(
         &mut self,
         tx: TxId,
-        table: &str,
+        t: &mut Table,
         assignments: &[(String, Expr)],
         filter: Option<&Expr>,
     ) -> Result<usize, DbError> {
-        let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
         let mut assigns = Vec::new();
         for (c, e) in assignments {
             let ci = t
                 .col_index(c)
                 .ok_or_else(|| DbError::new("42703", format!("kolom \"{}\" tidak ada", c)))?;
-            assigns.push((ci, bind(e, &t.columns)?));
+            let e = if ddl::is_default_marker(e) {
+                Expr::Literal(ddl::default_value(&t.columns[ci])?)
+            } else {
+                bind(e, &t.columns)?
+            };
+            assigns.push((ci, e));
         }
         let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
+        let checks = t.bound_checks()?;
         let mut changes: Vec<(usize, Vec<Value>)> = Vec::new();
         {
             let tr: &Table = t;
@@ -1447,6 +1507,7 @@ impl Database {
                     }
                     new[*ci] = v;
                 }
+                Table::verify_checks(&checks, &new)?;
                 changes.push((slot, new));
                 Ok(true)
             })?;
@@ -1476,6 +1537,28 @@ impl Database {
                             format!("duplikat primary key: {}", new[pk]),
                         ));
                     }
+                }
+            }
+        }
+        let changed: Vec<usize> = assigns.iter().map(|(c, _)| *c).collect();
+        if t.has_unique() || t.has_fk() || self.is_referenced(t) {
+            let skip: HashSet<usize> = changes.iter().map(|(s, _)| *s).collect();
+            let refs: Vec<&[Value]> = changes.iter().map(|(_, r)| &r[..]).collect();
+            t.unique_check(tx, &refs, &skip, Some(&changed))?;
+            if t.has_fk() {
+                self.fk_check_child(tx, t, &refs, Some(&changed))?;
+            }
+            if self.is_referenced(t) {
+                // hanya baris yang nilai kolom rujukannya benar-benar berubah
+                let old: Vec<&[Value]> = changes
+                    .iter()
+                    .filter_map(|(s, new)| {
+                        let o = t.rows[*s].as_deref()?;
+                        changed.iter().any(|c| o[*c].key() != new[*c].key()).then_some(o)
+                    })
+                    .collect();
+                if !old.is_empty() {
+                    self.fk_check_parent(tx, t, &old, &skip, Some(&changed))?;
                 }
             }
         }
@@ -1839,6 +1922,7 @@ impl Database {
             return Ok(());
         };
         let mut records = Vec::new();
+        let mut fks: Vec<Statement> = Vec::new();
         let mut names: Vec<&String> = self.tables.keys().collect();
         names.sort();
         for name in names {
@@ -1849,14 +1933,18 @@ impl Database {
                 columns: t
                     .columns
                     .iter()
-                    .map(|c| ColumnDef {
-                        name: c.name.clone(),
-                        dtype: c.dtype,
-                        not_null: c.not_null,
-                        primary_key: c.primary_key,
-                        auto_increment: c.auto_increment,
+                    .map(|c| {
+                        let mut d = c.to_def();
+                        if let Some((pt, pc)) = d.references.take() {
+                            fks.push(Statement::AlterTable {
+                                table: t.name.clone(),
+                                action: AlterAction::AddForeignKey(c.name.clone(), pt, pc),
+                            });
+                        }
+                        d
                     })
                     .collect(),
+                checks: t.checks.clone(),
                 if_not_exists: false,
             };
             enc.sql(&create.to_string());
@@ -1865,7 +1953,8 @@ impl Database {
                     name: idx.name.clone(),
                     table: t.name.clone(),
                     column: t.columns[idx.col].name.clone(),
-                    if_not_exists: false,
+                    if_not_exists: true,
+                    unique: idx.unique,
                 };
                 enc.sql(&ci.to_string());
             }
@@ -1882,6 +1971,13 @@ impl Database {
             if enc.entries > 0 {
                 records.push(enc.finish());
             }
+        }
+        if !fks.is_empty() {
+            let mut enc = TxnEncoder::default();
+            for f in &fks {
+                enc.sql(&f.to_string());
+            }
+            records.push(enc.finish());
         }
         wal.rewrite(&records)
             .map_err(|e| DbError::new("58030", format!("checkpoint gagal: {}", e)))
@@ -1996,6 +2092,57 @@ mod tests {
         assert_eq!(qt(&mut db, "SELECT id FROM akun WHERE saldo = 0.20"), vec![vec!["2"]]);
         assert_eq!(qt(&mut db, "SELECT id FROM akun WHERE saldo > 0.15 ORDER BY saldo"), vec![vec!["2"], vec!["3"]]);
         assert_eq!(qt(&mut db, "SELECT floor(-1.5), ceil(-1.5), abs(-2.25), round(2.345, 2)"), vec![vec!["-2", "-1", "2.25", "2.35"]]);
+    }
+
+    #[test]
+    fn constraints() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE nasabah (id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, status TEXT DEFAULT 'aktif', dibuat TIMESTAMP DEFAULT now())").unwrap();
+        db.run_sql("CREATE TABLE rekening (no TEXT PRIMARY KEY, nasabah_id INT NOT NULL REFERENCES nasabah(id), saldo NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (saldo >= 0))").unwrap();
+        db.run_sql("INSERT INTO nasabah (email) VALUES ('a@x.id'), ('b@x.id')").unwrap();
+        assert_eq!(qt(&mut db, "SELECT status, dibuat IS NOT NULL FROM nasabah WHERE id = 1"), vec![vec!["aktif", "t"]]);
+        let e = db.run_sql("INSERT INTO nasabah (email) VALUES ('a@x.id')").unwrap_err();
+        assert_eq!(e.code, "23505");
+        db.run_sql("INSERT INTO rekening (no, nasabah_id) VALUES ('R1', 1)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT saldo FROM rekening"), vec![vec!["0.00"]]);
+        assert_eq!(db.run_sql("INSERT INTO rekening VALUES ('R2', 99, 10)").unwrap_err().code, "23503");
+        assert_eq!(db.run_sql("UPDATE rekening SET saldo = saldo - 1").unwrap_err().code, "23514");
+        assert_eq!(db.run_sql("DELETE FROM nasabah WHERE id = 1").unwrap_err().code, "23503");
+        db.run_sql("DELETE FROM nasabah WHERE id = 2").unwrap();
+        assert_eq!(db.run_sql("UPDATE nasabah SET email = 'a@x.id' WHERE id = 1").unwrap().len(), 1);
+        assert_eq!(db.run_sql("DROP TABLE nasabah").unwrap_err().code, "2BP01");
+        // NULL boleh berulang di kolom UNIQUE
+        db.run_sql("CREATE TABLE u (a INT UNIQUE)").unwrap();
+        db.run_sql("INSERT INTO u VALUES (NULL), (NULL), (1)").unwrap();
+        assert_eq!(db.run_sql("INSERT INTO u VALUES (1)").unwrap_err().code, "23505");
+        db.run_sql("INSERT INTO u DEFAULT VALUES").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM u"), vec![vec!["4"]]);
+    }
+
+    #[test]
+    fn alter_table() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE t (id INT PRIMARY KEY, nama TEXT)").unwrap();
+        db.run_sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')").unwrap();
+        db.run_sql("ALTER TABLE t ADD COLUMN saldo NUMERIC(12,2) NOT NULL DEFAULT 5").unwrap();
+        assert_eq!(qt(&mut db, "SELECT saldo FROM t WHERE id = 2"), vec![vec!["5.00"]]);
+        db.run_sql("ALTER TABLE t RENAME COLUMN nama TO name").unwrap();
+        db.run_sql("ALTER TABLE t ADD CONSTRAINT saldo_pos CHECK (saldo > 0)").unwrap();
+        assert!(db.run_sql("UPDATE t SET saldo = 0").is_err());
+        db.run_sql("ALTER TABLE t DROP CONSTRAINT saldo_pos").unwrap();
+        db.run_sql("ALTER TABLE t ALTER COLUMN id TYPE TEXT").unwrap();
+        assert_eq!(qt(&mut db, "SELECT name FROM t WHERE id = '2'"), vec![vec!["b"]]);
+        db.run_sql("ALTER TABLE t DROP COLUMN name").unwrap();
+        db.run_sql("ALTER TABLE t RENAME TO akun").unwrap();
+        assert_eq!(qt(&mut db, "SELECT * FROM akun ORDER BY id"), vec![vec!["1", "5.00"], vec!["2", "5.00"]]);
+        db.run_sql("ALTER TABLE akun ADD UNIQUE (saldo)").unwrap_err();
+        // ALTER di dalam transaksi bisa di-ROLLBACK
+        db.execute(&Statement::Begin, 7).unwrap();
+        for s in parse_sql("ALTER TABLE akun ADD COLUMN x INT; TRUNCATE akun").unwrap() {
+            db.execute(&s, 7).unwrap();
+        }
+        db.rollback(7);
+        assert_eq!(qt(&mut db, "SELECT * FROM akun ORDER BY id"), vec![vec!["1", "5.00"], vec!["2", "5.00"]]);
     }
 
     #[test]
@@ -2216,6 +2363,40 @@ mod tests {
             q(&mut db, "SELECT max(id), count(*) FROM t"),
             vec![vec![Value::Int(3), Value::Int(3)]]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_constraints_types() {
+        let dir = std::env::temp_dir().join(format!("axerasql_test2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let setup = "CREATE TABLE b (no TEXT PRIMARY KEY, a INT REFERENCES z(id), saldo NUMERIC(10,2) DEFAULT 1.5 CHECK (saldo >= 0), tgl DATE, ts TIMESTAMP, kode TEXT UNIQUE)";
+        {
+            let mut db = Database::open(&dir, false).unwrap();
+            db.run_sql("CREATE TABLE z (id INT PRIMARY KEY)").unwrap();
+            db.run_sql(setup).unwrap();
+            db.run_sql("INSERT INTO z VALUES (1)").unwrap();
+            db.run_sql("INSERT INTO b VALUES ('x', 1, 10.25, '2024-02-29', '2024-02-29 13:14:15.5', 'K1')").unwrap();
+            db.run_sql("INSERT INTO b (no, a) VALUES ('y', NULL)").unwrap();
+            db.run_sql("ALTER TABLE b ADD COLUMN ket TEXT DEFAULT 'baru'").unwrap();
+        }
+        for round in 0..2 {
+            let mut db = Database::open(&dir, false).unwrap();
+            assert_eq!(
+                qt(&mut db, "SELECT no, saldo, tgl, ts, ket FROM b ORDER BY no"),
+                vec![
+                    vec!["x", "10.25", "2024-02-29", "2024-02-29 13:14:15.5", "baru"],
+                    vec!["y", "1.50", "NULL", "NULL", "baru"]
+                ],
+                "putaran {}", round
+            );
+            assert_eq!(db.run_sql("INSERT INTO b (no, a) VALUES ('w', 5)").unwrap_err().code, "23503");
+            assert_eq!(db.run_sql("INSERT INTO b (no, kode) VALUES ('w', 'K1')").unwrap_err().code, "23505");
+            assert_eq!(db.run_sql("UPDATE b SET saldo = -1").unwrap_err().code, "23514");
+            if round == 0 {
+                db.run_sql("CHECKPOINT").unwrap();
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

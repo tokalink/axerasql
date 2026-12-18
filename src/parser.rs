@@ -151,6 +151,14 @@ impl Parser {
             "insert" => self.parse_insert(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
+            "alter" => self.parse_alter(),
+            "truncate" => {
+                self.pos += 1;
+                self.eat_kw("table");
+                let t = self.parse_table_name()?;
+                self.skip_rest();
+                Ok(Statement::Truncate(t))
+            }
             "begin" | "start" => {
                 self.pos += 1;
                 self.eat_kw("transaction");
@@ -236,8 +244,9 @@ impl Parser {
                 "AxeraSQL tahap ini baru punya satu database (axerasql) dan schema public; buat tabel langsung di sana".into(),
             );
         }
-        if self.eat_kw("unique") {
-            return Err("UNIQUE INDEX belum didukung (pakai PRIMARY KEY)".into());
+        let unique = self.eat_kw("unique");
+        if unique && !self.is_kw("index") {
+            return Err("syntax error: diharapkan INDEX setelah UNIQUE".into());
         }
         if self.eat_kw("index") {
             self.eat_kw("concurrently");
@@ -260,6 +269,7 @@ impl Parser {
                 table,
                 column,
                 if_not_exists,
+                unique,
             });
         }
         self.expect_kw("table")?;
@@ -267,45 +277,37 @@ impl Parser {
         let name = self.parse_table_name()?;
         self.expect(&Token::LParen)?;
         let mut columns: Vec<ColumnDef> = Vec::new();
+        let mut checks: Vec<(String, Expr)> = Vec::new();
         loop {
-            if self.eat_kw("primary") {
-                self.expect_kw("key")?;
-                self.expect(&Token::LParen)?;
-                let col = self.parse_ident()?;
-                if self.eat(&Token::Comma) {
-                    return Err("PRIMARY KEY multi-kolom belum didukung".into());
-                }
-                self.expect(&Token::RParen)?;
-                match columns.iter_mut().find(|c| c.name == col) {
-                    Some(c) => {
+            let cname = if self.eat_kw("constraint") { Some(self.parse_ident()?) } else { None };
+            if self.is_kw("primary") || self.is_kw("unique") || self.is_kw("foreign") || self.is_kw("check")
+                || (self.is_kw("key") || self.is_kw("index")) && cname.is_none()
+            {
+                match self.parse_table_constraint()? {
+                    TableConstraint::PrimaryKey(cols) | TableConstraint::Unique(cols) if cols.len() > 1 => {
+                        return Err("PRIMARY KEY/UNIQUE multi-kolom belum didukung; pakai satu kolom".into())
+                    }
+                    TableConstraint::PrimaryKey(cols) => {
+                        let c = find_col(&mut columns, &cols[0])?;
                         c.primary_key = true;
                         c.not_null = true;
                     }
-                    None => return Err(format!("kolom \"{}\" tidak ada", col)),
+                    TableConstraint::Unique(cols) => find_col(&mut columns, &cols[0])?.unique = true,
+                    TableConstraint::Check(e) => {
+                        let n = cname.unwrap_or_else(|| format!("{}_check{}", name, checks.len() + 1));
+                        checks.push((n, e));
+                    }
+                    TableConstraint::ForeignKey(col, t, pc) => {
+                        find_col(&mut columns, &col)?.references = Some((t, pc))
+                    }
+                    TableConstraint::Index => {}
                 }
             } else {
                 let cname = self.parse_ident()?;
                 let (dtype, auto_increment) = self.parse_type()?;
-                let mut col = ColumnDef {
-                    name: cname,
-                    dtype,
-                    not_null: false,
-                    primary_key: false,
-                    auto_increment,
-                };
-                loop {
-                    if self.eat_kw("not") {
-                        self.expect_kw("null")?;
-                        col.not_null = true;
-                    } else if self.eat_kw("null") {
-                    } else if self.eat_kw("primary") {
-                        self.expect_kw("key")?;
-                        col.primary_key = true;
-                        col.not_null = true;
-                    } else {
-                        break;
-                    }
-                }
+                let mut col = ColumnDef::new(cname, dtype);
+                col.auto_increment = auto_increment;
+                self.parse_column_options(&mut col)?;
                 columns.push(col);
             }
             if !self.eat(&Token::Comma) {
@@ -313,14 +315,270 @@ impl Parser {
             }
         }
         self.expect(&Token::RParen)?;
+        self.skip_table_options();
         if columns.iter().filter(|c| c.primary_key).count() > 1 {
             return Err("hanya boleh satu PRIMARY KEY".into());
         }
         Ok(Statement::CreateTable {
             name,
             columns,
+            checks,
             if_not_exists,
         })
+    }
+
+    /// Opsi tabel gaya MySQL (ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ...) diabaikan.
+    fn skip_table_options(&mut self) {
+        while let Some(t) = self.peek() {
+            if *t == Token::Semicolon {
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_column_options(&mut self, col: &mut ColumnDef) -> Result<(), String> {
+        loop {
+            if self.eat_kw("constraint") {
+                self.parse_ident()?;
+            }
+            if self.eat_kw("not") {
+                self.expect_kw("null")?;
+                col.not_null = true;
+            } else if self.eat_kw("null") {
+            } else if self.eat_kw("primary") {
+                self.expect_kw("key")?;
+                col.primary_key = true;
+                col.not_null = true;
+            } else if self.eat_kw("unique") {
+                self.eat_kw("key");
+                col.unique = true;
+            } else if self.eat_kw("default") {
+                col.default = Some(self.parse_unary()?);
+            } else if self.eat_kw("check") {
+                self.expect(&Token::LParen)?;
+                col.check = Some(self.parse_expr()?);
+                self.expect(&Token::RParen)?;
+            } else if self.eat_kw("references") {
+                let t = self.parse_table_name()?;
+                let pc = if self.eat(&Token::LParen) {
+                    let c = self.parse_ident()?;
+                    self.expect(&Token::RParen)?;
+                    Some(c)
+                } else {
+                    None
+                };
+                self.skip_fk_actions()?;
+                col.references = Some((t, pc));
+            } else if self.eat_kw("auto_increment") || self.eat_kw("autoincrement") {
+                col.auto_increment = true;
+            } else if self.eat_kw("generated") {
+                // GENERATED {ALWAYS|BY DEFAULT} AS IDENTITY
+                if !self.eat_kw("always") {
+                    self.expect_kw("by")?;
+                    self.expect_kw("default")?;
+                }
+                self.expect_kw("as")?;
+                self.expect_kw("identity")?;
+                col.auto_increment = true;
+            } else if self.eat_kw("comment") || self.eat_kw("collate") {
+                self.next();
+            } else if self.eat_kw("on") {
+                // MySQL: ON UPDATE CURRENT_TIMESTAMP
+                self.expect_kw("update")?;
+                self.parse_unary()?;
+            } else if self.eat_kw("unsigned") || self.eat_kw("signed") || self.eat_kw("zerofill") {
+            } else if self.eat_kw("character") {
+                self.expect_kw("set")?;
+                self.next();
+            } else if self.eat_kw("charset") {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// ON DELETE/UPDATE {RESTRICT|NO ACTION|CASCADE|SET NULL|SET DEFAULT}
+    fn skip_fk_actions(&mut self) -> Result<(), String> {
+        while self.is_kw("on") || self.is_kw("match") || self.is_kw("deferrable") || self.is_kw("initially") {
+            if self.eat_kw("match") || self.eat_kw("initially") {
+                self.next();
+                continue;
+            }
+            if self.eat_kw("deferrable") {
+                continue;
+            }
+            self.expect_kw("on")?;
+            if !self.eat_kw("delete") {
+                self.expect_kw("update")?;
+            }
+            if self.eat_kw("restrict") {
+            } else if self.eat_kw("no") {
+                self.expect_kw("action")?;
+            } else if self.is_kw("cascade") || self.is_kw("set") {
+                return Err("ON DELETE/UPDATE CASCADE/SET NULL belum didukung (hanya RESTRICT / NO ACTION)".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_ident_list(&mut self) -> Result<Vec<String>, String> {
+        self.expect(&Token::LParen)?;
+        let mut cols = vec![self.parse_ident()?];
+        while self.eat(&Token::Comma) {
+            cols.push(self.parse_ident()?);
+        }
+        self.expect(&Token::RParen)?;
+        Ok(cols)
+    }
+
+    fn parse_table_constraint(&mut self) -> Result<TableConstraint, String> {
+        if self.eat_kw("primary") {
+            self.expect_kw("key")?;
+            return Ok(TableConstraint::PrimaryKey(self.parse_ident_list()?));
+        }
+        if self.eat_kw("unique") {
+            if !self.eat_kw("key") {
+                self.eat_kw("index");
+            }
+            if !matches!(self.peek(), Some(Token::LParen)) {
+                self.parse_ident()?; // nama index MySQL
+            }
+            return Ok(TableConstraint::Unique(self.parse_ident_list()?));
+        }
+        if self.eat_kw("check") {
+            self.expect(&Token::LParen)?;
+            let e = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(TableConstraint::Check(e));
+        }
+        if self.eat_kw("foreign") {
+            self.expect_kw("key")?;
+            let cols = self.parse_ident_list()?;
+            if cols.len() != 1 {
+                return Err("FOREIGN KEY multi-kolom belum didukung".into());
+            }
+            self.expect_kw("references")?;
+            let t = self.parse_table_name()?;
+            let pc = if matches!(self.peek(), Some(Token::LParen)) {
+                let p = self.parse_ident_list()?;
+                Some(p[0].clone())
+            } else {
+                None
+            };
+            self.skip_fk_actions()?;
+            return Ok(TableConstraint::ForeignKey(cols[0].clone(), t, pc));
+        }
+        // MySQL: KEY idx (col) / INDEX idx (col) di dalam CREATE TABLE -> diabaikan
+        if self.eat_kw("key") || self.eat_kw("index") {
+            if !matches!(self.peek(), Some(Token::LParen)) {
+                self.parse_ident()?;
+            }
+            self.parse_ident_list()?;
+            return Ok(TableConstraint::Index);
+        }
+        Err(format!("syntax error di dekat {}", self.peek_desc()))
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement, String> {
+        self.expect_kw("alter")?;
+        self.expect_kw("table")?;
+        let _ = self.parse_if_exists_kw();
+        self.eat_kw("only");
+        let table = self.parse_table_name()?;
+        let action = if self.eat_kw("add") {
+            if self.eat_kw("constraint") {
+                let n = self.parse_ident()?;
+                self.alter_add_constraint(Some(n))?
+            } else if self.is_kw("check") || self.is_kw("unique") || self.is_kw("foreign") || self.is_kw("primary") {
+                self.alter_add_constraint(None)?
+            } else {
+                self.eat_kw("column");
+                let ine = self.parse_if_not_exists()?;
+                let cname = self.parse_ident()?;
+                let (dtype, ai) = self.parse_type()?;
+                let mut col = ColumnDef::new(cname, dtype);
+                col.auto_increment = ai;
+                self.parse_column_options(&mut col)?;
+                AlterAction::AddColumn(col, ine)
+            }
+        } else if self.eat_kw("drop") {
+            if self.eat_kw("constraint") {
+                let ie = self.parse_if_exists_kw();
+                AlterAction::DropConstraint(self.parse_ident()?, ie)
+            } else {
+                self.eat_kw("column");
+                let ie = self.parse_if_exists_kw();
+                let c = self.parse_ident()?;
+                self.eat_kw("cascade");
+                self.eat_kw("restrict");
+                AlterAction::DropColumn(c, ie)
+            }
+        } else if self.eat_kw("rename") {
+            if self.eat_kw("to") {
+                AlterAction::RenameTable(self.parse_table_name()?)
+            } else {
+                self.eat_kw("column");
+                let a = self.parse_ident()?;
+                self.expect_kw("to")?;
+                AlterAction::RenameColumn(a, self.parse_ident()?)
+            }
+        } else if self.eat_kw("alter") || self.eat_kw("modify") {
+            self.eat_kw("column");
+            let c = self.parse_ident()?;
+            if self.eat_kw("set") {
+                if self.eat_kw("default") {
+                    AlterAction::SetDefault(c, Some(self.parse_unary()?))
+                } else if self.eat_kw("not") {
+                    self.expect_kw("null")?;
+                    AlterAction::SetNotNull(c, true)
+                } else {
+                    self.expect_kw("data")?;
+                    self.expect_kw("type")?;
+                    AlterAction::AlterType(c, self.parse_type()?.0)
+                }
+            } else if self.eat_kw("drop") {
+                if self.eat_kw("default") {
+                    AlterAction::SetDefault(c, None)
+                } else {
+                    self.expect_kw("not")?;
+                    self.expect_kw("null")?;
+                    AlterAction::SetNotNull(c, false)
+                }
+            } else {
+                self.eat_kw("type");
+                let t = self.parse_type()?.0;
+                if self.eat_kw("using") {
+                    self.parse_expr()?;
+                }
+                AlterAction::AlterType(c, t)
+            }
+        } else {
+            return Err(format!("ALTER TABLE: aksi tidak dikenal di dekat {}", self.peek_desc()));
+        };
+        Ok(Statement::AlterTable { table, action })
+    }
+
+    fn alter_add_constraint(&mut self, name: Option<String>) -> Result<AlterAction, String> {
+        Ok(match self.parse_table_constraint()? {
+            TableConstraint::Check(e) => AlterAction::AddCheck(name, e),
+            TableConstraint::Unique(c) | TableConstraint::PrimaryKey(c) if c.len() == 1 => {
+                AlterAction::AddUnique(name, c[0].clone())
+            }
+            TableConstraint::ForeignKey(c, t, pc) => AlterAction::AddForeignKey(c, t, pc),
+            _ => return Err("constraint ini belum didukung di ALTER TABLE".into()),
+        })
+    }
+
+    fn parse_if_exists_kw(&mut self) -> bool {
+        if self.is_kw("if") && matches!(self.peek_at(1), Some(Token::Ident(s)) if s == "exists") {
+            self.pos += 2;
+            true
+        } else {
+            false
+        }
     }
 
     /// Mengembalikan (tipe, auto_increment).
@@ -424,8 +682,19 @@ impl Parser {
         } else {
             None
         };
-        self.expect_kw("values")?;
         let mut rows = Vec::new();
+        if self.eat_kw("default") {
+            self.expect_kw("values")?;
+            return Ok(Statement::Insert {
+                table,
+                columns: Some(vec![]),
+                rows: vec![vec![]],
+                returning: if self.eat_kw("returning") { self.parse_select_items()? } else { vec![] },
+            });
+        }
+        if !self.eat_kw("value") {
+            self.expect_kw("values")?;
+        }
         loop {
             self.expect(&Token::LParen)?;
             let mut row = vec![self.parse_expr()?];
@@ -784,6 +1053,9 @@ impl Parser {
                 "true" => Ok(Expr::Literal(Value::Bool(true))),
                 "false" => Ok(Expr::Literal(Value::Bool(false))),
                 "null" => Ok(Expr::Literal(Value::Null)),
+                "default" if self.peek() != Some(&Token::LParen) => {
+                    Ok(Expr::Function("default".into(), vec![]))
+                }
                 "current_user" | "session_user" | "user" | "current_role" | "current_schema"
                 | "current_catalog"
                     if self.peek() != Some(&Token::LParen) =>
@@ -895,4 +1167,18 @@ mod tests {
         let s = parse_sql("select a, count(*) as n from t where a > 1 and b like 'x%' group by a order by n desc limit 10 offset 2").unwrap();
         assert!(matches!(&s[0], Statement::Select(_)));
     }
+}
+
+enum TableConstraint {
+    PrimaryKey(Vec<String>),
+    Unique(Vec<String>),
+    Check(Expr),
+    ForeignKey(String, String, Option<String>),
+    Index,
+}
+
+fn find_col<'a>(cols: &'a mut [ColumnDef], name: &str) -> Result<&'a mut ColumnDef, String> {
+    cols.iter_mut()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("kolom \"{}\" tidak ada", name))
 }
