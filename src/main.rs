@@ -1,12 +1,12 @@
-use ngebuldb::{pgwire, Database};
+use axerasql::{pgwire, Database};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const HELP: &str = "NgebulDB - database SQL dari nol (kompatibel protokol PostgreSQL)
+const HELP: &str = "AxeraSQL - database SQL dari nol (kompatibel protokol PostgreSQL)
 
 Pemakaian:
-  ngebuldb [opsi]            jalankan server
-  ngebuldb bench [jumlah]    benchmark engine di dalam proses
+  axerasql [opsi]            jalankan server
+  axerasql bench [jumlah]    benchmark engine di dalam proses
 
 Opsi server:
   --host <alamat>      default 127.0.0.1

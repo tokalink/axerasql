@@ -375,7 +375,7 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
             .unwrap_or(Value::Null),
         "concat" => Value::Text(vals.iter().filter_map(|v| v.to_text()).collect()),
         "version" => Value::Text(format!(
-            "PostgreSQL 16.0 (NgebulDB {})",
+            "PostgreSQL 16.0 (AxeraSQL {})",
             env!("CARGO_PKG_VERSION")
         )),
         _ => {

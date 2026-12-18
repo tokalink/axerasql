@@ -1,6 +1,6 @@
 //! Server protokol PostgreSQL (wire protocol v3).
 //!
-//! Karena bicara "bahasa" PostgreSQL, NgebulDB langsung bisa dipakai dari
+//! Karena bicara "bahasa" PostgreSQL, AxeraSQL langsung bisa dipakai dari
 //! driver yang sudah ada: PHP (PDO pgsql), Go (pgx / lib/pq), Rust
 //! (tokio-postgres / sqlx), Node.js (pg), Python (psycopg), dll.
 
@@ -110,7 +110,7 @@ impl Shared {
 
 pub fn serve(addr: &str, shared: Arc<Shared>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    eprintln!("NgebulDB siap di {} (protokol PostgreSQL)", addr);
+    eprintln!("AxeraSQL siap di {} (protokol PostgreSQL)", addr);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let shared = shared.clone();

@@ -1,4 +1,4 @@
-//! NgebulDB — database SQL yang dibangun dari nol.
+//! AxeraSQL — database SQL yang dibangun dari nol.
 pub mod ast;
 pub mod engine;
 pub mod expr;

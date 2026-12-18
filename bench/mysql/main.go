@@ -1,4 +1,4 @@
-// Benchmark yang sama persis dijalankan ke NgebulDB dan PostgreSQL
+// Benchmark yang sama persis dijalankan ke AxeraSQL dan PostgreSQL
 // memakai driver Go pgx (sekaligus uji kompatibilitas driver).
 package main
 

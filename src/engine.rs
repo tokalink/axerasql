@@ -657,7 +657,7 @@ impl Database {
     /// Buka database dari folder data; WAL diputar ulang untuk memulihkan isi.
     pub fn open(dir: &Path, fsync: bool) -> Result<Database, String> {
         fs::create_dir_all(dir).map_err(|e| format!("gagal membuat folder data: {}", e))?;
-        let (wal, records) = Wal::open(&dir.join("ngebul.wal"), fsync)
+        let (wal, records) = Wal::open(&dir.join("axerasql.wal"), fsync)
             .map_err(|e| format!("gagal membuka WAL: {}", e))?;
         let mut db = Database::in_memory();
         // rowid -> slot per tabel, hanya selama replay
@@ -2086,7 +2086,7 @@ mod tests {
 
     #[test]
     fn wal_replay() {
-        let dir = std::env::temp_dir().join(format!("ngebul_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("axerasql_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         {
             let mut db = Database::open(&dir, false).unwrap();

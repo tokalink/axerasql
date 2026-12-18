@@ -1,7 +1,7 @@
-# NgebulDB
+# AxeraSQL
 
 Database SQL yang dibangun dari nol dengan Rust, **tanpa satu pun dependency**.
-NgebulDB berbicara dengan **protokol PostgreSQL**, jadi bisa langsung dipakai dari
+AxeraSQL berbicara dengan **protokol PostgreSQL**, jadi bisa langsung dipakai dari
 PHP, Go, Rust, Node.js, Python, dll. memakai driver PostgreSQL yang sudah ada,
 tanpa driver khusus.
 
@@ -13,7 +13,7 @@ tanpa driver khusus.
 
 ```bash
 cargo build --release
-./target/release/ngebuldb --data ./data --port 5433
+./target/release/axerasql --data ./data --port 5433
 ```
 
 Opsi:
@@ -31,7 +31,7 @@ Coba dengan psql: `psql -h 127.0.0.1 -p 5433 -U app -d app`
 
 ## Koneksi dari bahasa lain
 
-Pakai driver PostgreSQL biasa, arahkan ke port NgebulDB.
+Pakai driver PostgreSQL biasa, arahkan ke port AxeraSQL.
 
 **PHP (PDO)**
 ```php
@@ -107,10 +107,10 @@ Driver dan query yang **sama persis** (Go pgx / go-sql-driver), 1 juta baris,
 mesin yang sama (4 vCPU, 15 GB RAM). Latensi = median 15 kali jalan.
 
 Pengaturan durabilitas disamakan: PostgreSQL `synchronous_commit=off`,
-MariaDB `innodb_flush_log_at_trx_commit=2`, NgebulDB tanpa `--fsync`
+MariaDB `innodb_flush_log_at_trx_commit=2`, AxeraSQL tanpa `--fsync`
 (semua commit masuk ke OS, fsync tidak di setiap commit). Buffer pool/shared_buffers 2 GB.
 
-| Uji | NgebulDB | PostgreSQL 16 | MariaDB 10.11 |
+| Uji | AxeraSQL | PostgreSQL 16 | MariaDB 10.11 |
 |---|---|---|---|
 | Load 1 juta baris (batch 1000, 4 koneksi) | **0,89 dtk** | 1,49 dtk | 1,99 dtk |
 | CREATE INDEX pada 1 juta baris | **196 ms** | 226 ms | 532 ms |
@@ -127,12 +127,12 @@ MariaDB `innodb_flush_log_at_trx_commit=2`, NgebulDB tanpa `--fsync`
 | Transfer saldo (BEGIN, 2× UPDATE, COMMIT), 16 klien | 34,6 rb/dtk | 34,2 rb/dtk | 17,1 rb/dtk |
 | Total saldo tetap konsisten setelah transfer | OK | OK | OK |
 
-Ulangi sendiri: `bench/postgres-ngebul` (NgebulDB & PostgreSQL) dan `bench/mysql`.
+Ulangi sendiri: `bench/postgres-axerasql` (AxeraSQL & PostgreSQL) dan `bench/mysql`.
 
 Catatan jujur: keunggulan terbesar ada di agregasi dan baca paralel. Untuk
 transaksi tulis yang banyak bolak-balik jaringan, hasilnya setara PostgreSQL.
 Perbandingan ini adil untuk data yang muat di RAM; PostgreSQL/MySQL tetap
-bisa menangani data yang jauh lebih besar dari RAM, NgebulDB belum (lihat roadmap).
+bisa menangani data yang jauh lebih besar dari RAM, AxeraSQL belum (lihat roadmap).
 
 ## Uji & build otomatis
 

@@ -19,10 +19,10 @@ jobs:
       - run: cargo test --release
       - uses: actions/upload-artifact@v4
         with:
-          name: ngebuldb-${{ matrix.os }}
+          name: axerasql-${{ matrix.os }}
           path: |
-            target/release/ngebuldb
-            target/release/ngebuldb.exe
+            target/release/axerasql
+            target/release/axerasql.exe
           if-no-files-found: ignore
 
   integration:
@@ -43,9 +43,9 @@ jobs:
         run: ./scripts/integration.sh
       - name: Benchmark singkat lewat driver Go pgx (100 ribu baris)
         run: |
-          ./target/release/ngebuldb --memory --port 5433 &
+          ./target/release/axerasql --memory --port 5433 &
           sleep 1
-          cd bench/postgres-ngebul
-          go run . -url "postgres://app@127.0.0.1:5433/app?sslmode=disable" -name NgebulDB -rows 100000 -dur 2s
+          cd bench/postgres-axerasql
+          go run . -url "postgres://app@127.0.0.1:5433/app?sslmode=disable" -name AxeraSQL -rows 100000 -dur 2s
       - name: Uji driver Rust tokio-postgres (server dari langkah sebelumnya)
         run: cd clients/rust && cargo run --release

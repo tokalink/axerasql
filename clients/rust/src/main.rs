@@ -1,4 +1,4 @@
-// Uji koneksi Rust (tokio-postgres) ke NgebulDB
+// Uji koneksi Rust (tokio-postgres) ke AxeraSQL
 use tokio_postgres::NoTls;
 
 #[tokio::main]

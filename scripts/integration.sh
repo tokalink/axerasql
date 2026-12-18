@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PORT=${PORT:-55433}
 DATA=$(mktemp -d)
-BIN=target/release/ngebuldb
+BIN=target/release/axerasql
 cargo build --release
 
 start() { "$BIN" --data "$DATA" --port "$PORT" > "$DATA/server.log" 2>&1 & PID=$!; for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return; sleep 0.1; done; cat "$DATA/server.log"; exit 1; }

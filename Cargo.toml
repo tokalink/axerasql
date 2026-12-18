@@ -1,5 +1,5 @@
 [package]
-name = "ngebuldb"
+name = "axerasql"
 version = "0.1.0"
 edition = "2021"
 description = "Database SQL yang dibangun dari nol, kompatibel protokol PostgreSQL"

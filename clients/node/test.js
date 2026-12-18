@@ -1,4 +1,4 @@
-// Uji koneksi Node.js (pg) ke NgebulDB
+// Uji koneksi Node.js (pg) ke AxeraSQL
 const { Pool } = require('pg');
 (async () => {
   const pool = new Pool({ host: '127.0.0.1', port: 5433, user: 'app', database: 'app' });
