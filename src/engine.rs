@@ -2424,6 +2424,26 @@ mod tests {
     }
 
     #[test]
+    fn window_functions() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE m (id INT PRIMARY KEY, akun TEXT, tgl DATE, jml DECIMAL(18,2))").unwrap();
+        db.run_sql("INSERT INTO m VALUES (1,'A','2024-01-01',100),(2,'A','2024-01-02',-30.5),(3,'B','2024-01-01',500),(4,'A','2024-01-02',10),(5,'B','2024-01-05',-200.25)").unwrap();
+        assert_eq!(
+            qt(&mut db, "SELECT id, SUM(jml) OVER (PARTITION BY akun ORDER BY tgl, id) s FROM m ORDER BY akun, id"),
+            vec![vec!["1", "100.00"], vec!["2", "69.50"], vec!["4", "79.50"], vec!["3", "500.00"], vec!["5", "299.75"]]
+        );
+        assert_eq!(
+            qt(&mut db, "SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) rn, RANK() OVER (ORDER BY tgl) rk, LAG(id) OVER (ORDER BY id) p FROM m ORDER BY rn LIMIT 2"),
+            vec![vec!["5", "1", "5", "4"], vec!["4", "2", "3", "3"]]
+        );
+        assert_eq!(
+            qt(&mut db, "SELECT akun, SUM(jml), SUM(SUM(jml)) OVER () FROM m GROUP BY akun ORDER BY akun"),
+            vec![vec!["A", "79.50", "379.25"], vec!["B", "299.75", "379.25"]]
+        );
+        assert!(db.run_sql("SELECT SUM(ROW_NUMBER() OVER ()) OVER () FROM m").is_err());
+    }
+
+    #[test]
     fn dates() {
         let mut db = Database::in_memory();
         db.run_sql("CREATE TABLE trx (id INT PRIMARY KEY, tgl DATE, waktu TIMESTAMP)").unwrap();

@@ -350,6 +350,9 @@ impl Database {
             temp = self.build_from(&s, tx, scope, describe)?;
             Some(&temp)
         };
+        if select_has_window(&s) {
+            return self.run_window(&s, tx, table, describe);
+        }
         if describe {
             let p = self.plan_select(&s, table)?;
             return Ok(QueryResult {
@@ -718,4 +721,487 @@ fn scan_with(t: &Table, tx: TxId, filter: &Option<Expr>) -> Result<Vec<Vec<Value
         Ok(true)
     })?;
     Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// Window function: f(..) OVER (PARTITION BY .. ORDER BY ..)
+// ---------------------------------------------------------------------------
+
+const WIN: &str = "__window";
+
+fn is_window(e: &Expr) -> bool {
+    matches!(e, Expr::Function(n, _) if n == WIN)
+}
+
+fn contains_window(e: &Expr) -> bool {
+    let mut f = false;
+    e.visit(&mut |x| {
+        if is_window(x) {
+            f = true
+        }
+    });
+    f
+}
+
+pub(super) fn select_has_window(s: &Select) -> bool {
+    s.items.iter().any(|it| matches!(it, SelectItem::Expr(e, _) if contains_window(e)))
+        || s.order_by.iter().any(|o| contains_window(&o.expr))
+}
+
+struct WinSpec {
+    name: String,
+    frame: i64,
+    args: Vec<usize>,
+    parts: Vec<usize>,
+    order: Vec<(usize, bool)>,
+}
+
+/// Pecah ekspresi: bagian tanpa window dihitung di query dalam (kolom "__iN"),
+/// window menjadi kolom "__wN".
+struct Lifter {
+    inner: Vec<SelectItem>,
+    wins: Vec<WinSpec>,
+}
+
+impl Lifter {
+    fn push_inner(&mut self, e: &Expr) -> usize {
+        let k = self.inner.len();
+        self.inner.push(SelectItem::Expr(e.clone(), Some(format!("__i{}", k))));
+        k
+    }
+
+    fn lift(&mut self, e: &Expr) -> Result<Expr, DbError> {
+        if !contains_window(e) {
+            if matches!(e, Expr::Literal(_) | Expr::Param(_)) {
+                return Ok(e.clone());
+            }
+            let k = self.push_inner(e);
+            return Ok(Expr::Column(format!("__i{}", k)));
+        }
+        if let Expr::Function(n, a) = e {
+            if n == WIN {
+                return self.window(a);
+            }
+        }
+        let b = |x: &Expr, me: &mut Lifter| -> Result<Box<Expr>, DbError> { Ok(Box::new(me.lift(x)?)) };
+        Ok(match e {
+            Expr::Binary(l, op, r) => Expr::Binary(b(l, self)?, *op, b(r, self)?),
+            Expr::Neg(x) => Expr::Neg(b(x, self)?),
+            Expr::Not(x) => Expr::Not(b(x, self)?),
+            Expr::IsNull(x, n) => Expr::IsNull(b(x, self)?, *n),
+            Expr::Cast(x, t) => Expr::Cast(b(x, self)?, *t),
+            Expr::Like(l, r, n) => Expr::Like(b(l, self)?, b(r, self)?, *n),
+            Expr::InList(x, list, n) => Expr::InList(
+                b(x, self)?,
+                list.iter().map(|y| self.lift(y)).collect::<Result<_, _>>()?,
+                *n,
+            ),
+            Expr::Function(n, args) => {
+                Expr::Function(n.clone(), args.iter().map(|y| self.lift(y)).collect::<Result<_, _>>()?)
+            }
+            Expr::Case(op, whens, els) => Expr::Case(
+                match op {
+                    Some(o) => Some(b(o, self)?),
+                    None => None,
+                },
+                whens
+                    .iter()
+                    .map(|(w, t)| Ok((self.lift(w)?, self.lift(t)?)))
+                    .collect::<Result<_, DbError>>()?,
+                match els {
+                    Some(x) => Some(b(x, self)?),
+                    None => None,
+                },
+            ),
+            _ => return Err(DbError::new("0A000", "window function di posisi ini belum didukung")),
+        })
+    }
+
+    fn window(&mut self, a: &[Expr]) -> Result<Expr, DbError> {
+        let bad = || DbError::new("42601", "definisi window tidak valid");
+        let lit_int = |e: Option<&Expr>| match e {
+            Some(Expr::Literal(Value::Int(n))) => Ok(*n as usize),
+            _ => Err(bad()),
+        };
+        let name = match a.first() {
+            Some(Expr::Literal(Value::Text(n))) => n.clone(),
+            _ => return Err(bad()),
+        };
+        let frame = lit_int(a.get(1))? as i64;
+        let mut p = 2;
+        let na = lit_int(a.get(p))?;
+        p += 1;
+        let mut args = Vec::new();
+        for e in &a[p..p + na] {
+            if contains_window(e) {
+                return Err(DbError::new("42P20", "window function tidak boleh bersarang"));
+            }
+            args.push(self.push_inner(e));
+        }
+        p += na;
+        let np = lit_int(a.get(p))?;
+        p += 1;
+        let mut parts = Vec::new();
+        for e in &a[p..p + np] {
+            parts.push(self.push_inner(e));
+        }
+        p += np;
+        let no = lit_int(a.get(p))?;
+        p += 1;
+        let mut order = Vec::new();
+        for k in 0..no {
+            let e = a.get(p + 2 * k).ok_or_else(bad)?;
+            let desc = matches!(a.get(p + 2 * k + 1), Some(Expr::Literal(Value::Bool(true))));
+            order.push((self.push_inner(e), desc));
+        }
+        let j = self.wins.len();
+        self.wins.push(WinSpec { name, frame, args, parts, order });
+        Ok(Expr::Column(format!("__w{}", j)))
+    }
+}
+
+/// Urutan nilai untuk window/ORDER BY: NULL di akhir (ASC).
+fn cmp_nulls_last(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a.is_null(), b.is_null()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        _ => crate::value::compare(a, b).unwrap_or(Equal),
+    }
+}
+
+fn window_type(w: &WinSpec, types: &[DataType]) -> DataType {
+    let arg = w.args.first().map(|i| types[*i]).unwrap_or(DataType::Int);
+    match w.name.as_str() {
+        "row_number" | "rank" | "dense_rank" | "ntile" | "count" | "count_star" => DataType::Int,
+        "percent_rank" | "cume_dist" => DataType::Float,
+        "avg" => match arg {
+            DataType::Float => DataType::Float,
+            _ => DataType::Decimal(crate::decimal::FREE),
+        },
+        _ => arg,
+    }
+}
+
+fn compute_window(w: &WinSpec, rows: &[Vec<Value>]) -> Result<Vec<Value>, DbError> {
+    use std::cmp::Ordering::*;
+    let n = rows.len();
+    let mut idx: Vec<usize> = (0..n).collect();
+    let same_part = |a: usize, b: usize| w.parts.iter().all(|p| cmp_nulls_last(&rows[a][*p], &rows[b][*p]) == Equal);
+    let peer = |a: usize, b: usize| w.order.iter().all(|(o, _)| cmp_nulls_last(&rows[a][*o], &rows[b][*o]) == Equal);
+    idx.sort_by(|&a, &b| {
+        for p in &w.parts {
+            let c = cmp_nulls_last(&rows[a][*p], &rows[b][*p]);
+            if c != Equal {
+                return c;
+            }
+        }
+        for (o, desc) in &w.order {
+            let c = cmp_nulls_last(&rows[a][*o], &rows[b][*o]);
+            let c = if *desc { c.reverse() } else { c };
+            if c != Equal {
+                return c;
+            }
+        }
+        Equal
+    });
+    let arg = |r: usize, k: usize| -> Value { w.args.get(k).map(|i| rows[r][*i].clone()).unwrap_or(Value::Null) };
+    let agg_kind = match w.name.as_str() {
+        "sum" => Some(AggKind::Sum),
+        "avg" => Some(AggKind::Avg),
+        "count" => Some(AggKind::Count),
+        "count_star" => Some(AggKind::CountStar),
+        "min" => Some(AggKind::Min),
+        "max" => Some(AggKind::Max),
+        "bool_and" | "every" => Some(AggKind::BoolAnd),
+        "bool_or" => Some(AggKind::BoolOr),
+        _ => None,
+    };
+    let mut out = vec![Value::Null; n];
+    let mut start = 0;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && same_part(idx[start], idx[end]) {
+            end += 1;
+        }
+        let part = &idx[start..end];
+        let m = part.len();
+        // batas kelompok sebaya (peer) untuk setiap posisi
+        let mut peer_start = vec![0usize; m];
+        let mut peer_end = vec![0usize; m];
+        let mut i = 0;
+        while i < m {
+            let mut j = i + 1;
+            while j < m && (w.order.is_empty() || peer(part[i], part[j])) {
+                j += 1;
+            }
+            for k in i..j {
+                peer_start[k] = i;
+                peer_end[k] = j;
+            }
+            i = j;
+        }
+        match (w.name.as_str(), agg_kind) {
+            (_, Some(kind)) => {
+                let feed = |acc: &mut Acc, r: usize| acc.update(kind, if kind == AggKind::CountStar { None } else { Some(&rows[r][w.args[0]]) });
+                if kind != AggKind::CountStar && w.args.is_empty() {
+                    return Err(DbError::new("42601", format!("{}() butuh argumen", w.name)));
+                }
+                if w.frame == 2 || w.order.is_empty() {
+                    let mut acc = Acc::new();
+                    for &r in part {
+                        feed(&mut acc, r)?;
+                    }
+                    let v = acc.finish(kind);
+                    for &r in part {
+                        out[r] = v.clone();
+                    }
+                } else if w.frame == 1 {
+                    let mut acc = Acc::new();
+                    for &r in part {
+                        feed(&mut acc, r)?;
+                        out[r] = acc.finish(kind);
+                    }
+                } else {
+                    let mut acc = Acc::new();
+                    let mut k = 0;
+                    while k < m {
+                        let e = peer_end[k];
+                        for &r in &part[k..e] {
+                            feed(&mut acc, r)?;
+                        }
+                        let v = acc.finish(kind);
+                        for &r in &part[k..e] {
+                            out[r] = v.clone();
+                        }
+                        k = e;
+                    }
+                }
+            }
+            ("row_number", _) => {
+                for (k, &r) in part.iter().enumerate() {
+                    out[r] = Value::Int(k as i64 + 1);
+                }
+            }
+            ("rank", _) => {
+                for (k, &r) in part.iter().enumerate() {
+                    out[r] = Value::Int(peer_start[k] as i64 + 1);
+                }
+            }
+            ("dense_rank", _) => {
+                let mut d = 0;
+                for (k, &r) in part.iter().enumerate() {
+                    if k == peer_start[k] {
+                        d += 1;
+                    }
+                    out[r] = Value::Int(d);
+                }
+            }
+            ("percent_rank", _) => {
+                for (k, &r) in part.iter().enumerate() {
+                    out[r] = Value::Float(if m > 1 { peer_start[k] as f64 / (m - 1) as f64 } else { 0.0 });
+                }
+            }
+            ("cume_dist", _) => {
+                for (k, &r) in part.iter().enumerate() {
+                    out[r] = Value::Float(peer_end[k] as f64 / m as f64);
+                }
+            }
+            ("ntile", _) => {
+                let b = match arg(part[0], 0) {
+                    Value::Int(b) if b > 0 => b as usize,
+                    _ => return Err(DbError::new("22014", "argumen ntile harus bilangan bulat > 0")),
+                };
+                let (q, rem) = (m / b, m % b);
+                let mut k = 0;
+                for bucket in 0..b {
+                    let size = q + usize::from(bucket < rem);
+                    for _ in 0..size {
+                        out[part[k]] = Value::Int(bucket as i64 + 1);
+                        k += 1;
+                    }
+                }
+            }
+            ("lag" | "lead", _) => {
+                if w.args.is_empty() {
+                    return Err(DbError::new("42601", format!("{}() butuh argumen", w.name)));
+                }
+                for (k, &r) in part.iter().enumerate() {
+                    let off = match arg(r, 1) {
+                        Value::Null if w.args.len() < 2 => 1,
+                        Value::Int(o) => o,
+                        _ => return Err(DbError::new("22023", "offset lag/lead harus bilangan bulat")),
+                    };
+                    let target = if w.name == "lag" { k as i64 - off } else { k as i64 + off };
+                    out[r] = if target >= 0 && (target as usize) < m {
+                        arg(part[target as usize], 0)
+                    } else {
+                        arg(r, 2)
+                    };
+                }
+            }
+            ("first_value", _) => {
+                let v = arg(part[0], 0);
+                for &r in part {
+                    out[r] = v.clone();
+                }
+            }
+            ("last_value", _) => {
+                for (k, &r) in part.iter().enumerate() {
+                    let last = if w.frame == 2 || w.order.is_empty() {
+                        m - 1
+                    } else if w.frame == 1 {
+                        k
+                    } else {
+                        peer_end[k] - 1
+                    };
+                    out[r] = arg(part[last], 0);
+                }
+            }
+            (other, _) => {
+                return Err(DbError::new("42883", format!("window function {}() belum didukung", other)))
+            }
+        }
+        start = end;
+    }
+    Ok(out)
+}
+
+impl Database {
+    /// SELECT yang memakai window function.
+    pub(super) fn run_window(&self, s: &Select, tx: TxId, table: Option<&Table>, describe: bool) -> Result<QueryResult, DbError> {
+        let cols = table.map(|t| &t.columns[..]).unwrap_or(NO_COLUMNS);
+        // 1) daftar output (wildcard dijabarkan)
+        let mut outputs: Vec<(String, Expr)> = Vec::new();
+        for it in &s.items {
+            match it {
+                SelectItem::Expr(e, alias) => {
+                    let name = alias.clone().unwrap_or_else(|| match e {
+                        Expr::Function(n, a) if n == WIN => match a.first() {
+                            Some(Expr::Literal(Value::Text(f))) if f == "count_star" => "count".into(),
+                            Some(Expr::Literal(Value::Text(f))) => f.clone(),
+                            _ => "?column?".into(),
+                        },
+                        e => default_name(e),
+                    });
+                    outputs.push((name, e.clone()));
+                }
+                w => {
+                    for (name, e) in expand_items(std::slice::from_ref(w), cols)? {
+                        let Expr::ColumnIdx(i) = e else { continue };
+                        outputs.push((name, Expr::Column(cols[i].name.clone())));
+                    }
+                }
+            }
+        }
+        // 2) pecah ekspresi
+        let mut lf = Lifter { inner: Vec::new(), wins: Vec::new() };
+        let out_exprs: Vec<Expr> = outputs.iter().map(|(_, e)| lf.lift(e)).collect::<Result<_, _>>()?;
+        enum SortKey {
+            Out(usize),
+            Expr(Expr),
+        }
+        let mut sort_keys = Vec::new();
+        for o in &s.order_by {
+            let key = match &o.expr {
+                Expr::Literal(Value::Int(k)) if *k >= 1 && (*k as usize) <= outputs.len() => SortKey::Out(*k as usize - 1),
+                Expr::Column(c) if outputs.iter().any(|(n, _)| n == c) => {
+                    SortKey::Out(outputs.iter().position(|(n, _)| n == c).unwrap())
+                }
+                e => SortKey::Expr(lf.lift(e)?),
+            };
+            sort_keys.push((key, o.desc));
+        }
+        // 3) query dalam: WHERE / GROUP BY / HAVING seperti biasa, tanpa ORDER/LIMIT
+        let mut inner = s.clone();
+        inner.items = std::mem::take(&mut lf.inner);
+        if inner.items.is_empty() {
+            inner.items.push(SelectItem::Expr(Expr::Literal(Value::Int(1)), Some("__i0".into())));
+        }
+        inner.order_by.clear();
+        inner.distinct = false;
+        inner.offset = None;
+        inner.limit = if describe { Some(Expr::Literal(Value::Int(0))) } else { None };
+        let r = self.run_select_on(&inner, tx, table)?;
+        let in_cols = r.columns.unwrap_or_default();
+        let in_types: Vec<DataType> = in_cols.iter().map(|c| c.1).collect();
+        // 4) hitung setiap window
+        let mut rows = r.rows;
+        let mut combined: Vec<Column> = in_cols
+            .iter()
+            .map(|(n, t)| Column {
+                name: n.clone(),
+                dtype: *t,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default: None,
+                references: None,
+            })
+            .collect();
+        let wins = std::mem::take(&mut lf.wins);
+        let mut wvals = Vec::with_capacity(wins.len());
+        for (j, w) in wins.iter().enumerate() {
+            wvals.push(compute_window(w, &rows)?);
+            let mut c = combined[0].clone();
+            c.name = format!("__w{}", j);
+            c.dtype = window_type(w, &in_types);
+            combined.push(c);
+        }
+        for (ri, row) in rows.iter_mut().enumerate() {
+            for wv in &wvals {
+                row.push(wv[ri].clone());
+            }
+        }
+        // 5) ekspresi output & kunci urut
+        let bound: Vec<Expr> = out_exprs.iter().map(|e| bind(e, &combined)).collect::<Result<_, _>>()?;
+        let types: Vec<DataType> = bound.iter().map(|e| expr_type(e, &combined)).collect();
+        let sort_bound: Vec<(Option<Expr>, usize, bool)> = sort_keys
+            .into_iter()
+            .map(|(k, d)| match k {
+                SortKey::Out(i) => Ok((None, i, d)),
+                SortKey::Expr(e) => Ok((Some(bind(&e, &combined)?), 0, d)),
+            })
+            .collect::<Result<_, DbError>>()?;
+        let mut final_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let out: Vec<Value> = bound.iter().map(|e| eval(e, row)).collect::<Result<_, _>>()?;
+            let keys: Vec<Value> = sort_bound
+                .iter()
+                .map(|(e, i, _)| match e {
+                    Some(e) => eval(e, row),
+                    None => Ok(out[*i].clone()),
+                })
+                .collect::<Result<_, _>>()?;
+            final_rows.push((out, keys));
+        }
+        if !sort_bound.is_empty() {
+            final_rows.sort_by(|a, b| {
+                for (k, (_, _, desc)) in sort_bound.iter().enumerate() {
+                    let c = cmp_nulls_last(&a.1[k], &b.1[k]);
+                    let c = if *desc { c.reverse() } else { c };
+                    if c != std::cmp::Ordering::Equal {
+                        return c;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        let mut out_rows: Vec<Vec<Value>> = final_rows.into_iter().map(|r| r.0).collect();
+        if s.distinct {
+            let mut seen = HashSet::new();
+            out_rows.retain(|row| seen.insert(row.iter().map(join_key).collect::<Vec<_>>()));
+        }
+        let offset = const_usize(s.offset.as_ref(), "OFFSET")?.unwrap_or(0);
+        out_rows.drain(..offset.min(out_rows.len()));
+        if let Some(l) = const_usize(s.limit.as_ref(), "LIMIT")? {
+            out_rows.truncate(l);
+        }
+        Ok(QueryResult {
+            columns: Some(outputs.into_iter().map(|(n, _)| n).zip(types).collect()),
+            tag: format!("SELECT {}", out_rows.len()),
+            rows: out_rows,
+        })
+    }
 }

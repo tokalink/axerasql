@@ -1650,7 +1650,7 @@ impl Parser {
                     self.pos += 1;
                     if s == "count" && self.eat(&Token::Star) {
                         self.expect(&Token::RParen)?;
-                        return Ok(Expr::CountStar);
+                        return self.maybe_over("count_star".into(), vec![], Expr::CountStar);
                     }
                     if crate::ast::is_aggregate_name(&s) && self.eat_kw("distinct") {
                         let e = self.parse_expr()?;
@@ -1705,7 +1705,8 @@ impl Parser {
                         }
                         self.expect(&Token::RParen)?;
                     }
-                    Ok(Expr::Function(s, args))
+                    let plain = Expr::Function(s.clone(), args.clone());
+                    self.maybe_over(s, args, plain)
                 }
                 _ if RESERVED.contains(&s.as_str()) => {
                     Err(format!("syntax error di dekat \"{}\"", s))
@@ -1717,6 +1718,83 @@ impl Parser {
                 Err(format!("syntax error di dekat {}", self.peek_desc()))
             }
         }
+    }
+
+    /// `f(args) OVER (PARTITION BY .. ORDER BY .. [frame])` -> Function("__window", ..).
+    /// Susunan argumen: [nama, frame, n_arg, arg.., n_partisi, partisi.., n_order, (expr, desc)..]
+    /// frame: 0 = default (RANGE s/d baris sebaya), 1 = ROWS s/d baris ini, 2 = seluruh partisi.
+    fn maybe_over(&mut self, name: String, args: Vec<Expr>, plain: Expr) -> Result<Expr, String> {
+        if !self.eat_kw("over") {
+            return Ok(plain);
+        }
+        self.expect(&Token::LParen)?;
+        let mut parts = Vec::new();
+        if self.eat_kw("partition") {
+            self.expect_kw("by")?;
+            loop {
+                parts.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let mut order = Vec::new();
+        if self.eat_kw("order") {
+            self.expect_kw("by")?;
+            loop {
+                let e = self.parse_expr()?;
+                let desc = if self.eat_kw("desc") {
+                    true
+                } else {
+                    self.eat_kw("asc");
+                    false
+                };
+                if self.eat_kw("nulls") {
+                    if !(self.eat_kw("first") || self.eat_kw("last")) {
+                        return Err("NULLS butuh FIRST atau LAST".into());
+                    }
+                }
+                order.push((e, desc));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let mut frame = 0i64;
+        if self.is_kw("rows") || self.is_kw("range") {
+            let rows = self.eat_kw("rows");
+            if !rows {
+                self.eat_kw("range");
+            }
+            let mut words = Vec::new();
+            while let Some(Token::Ident(w)) = self.peek().cloned() {
+                words.push(w);
+                self.pos += 1;
+            }
+            let w = words.join(" ");
+            frame = match w.as_str() {
+                "unbounded preceding" | "between unbounded preceding and current row" => {
+                    if rows { 1 } else { 0 }
+                }
+                "between unbounded preceding and unbounded following" => 2,
+                _ => return Err(format!("frame window \"{}\" belum didukung", w)),
+            };
+        }
+        self.expect(&Token::RParen)?;
+        let mut a = vec![
+            Expr::Literal(Value::Text(name)),
+            Expr::Literal(Value::Int(frame)),
+            Expr::Literal(Value::Int(args.len() as i64)),
+        ];
+        a.extend(args);
+        a.push(Expr::Literal(Value::Int(parts.len() as i64)));
+        a.extend(parts);
+        a.push(Expr::Literal(Value::Int(order.len() as i64)));
+        for (e, d) in order {
+            a.push(e);
+            a.push(Expr::Literal(Value::Bool(d)));
+        }
+        Ok(Expr::Function("__window".into(), a))
     }
 
     /// Kolom, mendukung "tabel.kolom" (prefix tabel diabaikan).
