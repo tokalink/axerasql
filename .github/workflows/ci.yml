@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: Build & unit test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: cargo test --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ngebuldb-${{ matrix.os }}
+          path: |
+            target/release/ngebuldb
+            target/release/ngebuldb.exe
+          if-no-files-found: ignore
+
+  integration:
+    name: Integrasi (psql, PHP, Node.js, Go, Rust)
+    runs-on: ubuntu-latest
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client php-cli php-pgsql
+      - name: Uji integrasi psql + PHP + Node.js + restart/WAL
+        run: ./scripts/integration.sh
+      - name: Benchmark singkat lewat driver Go pgx (100 ribu baris)
+        run: |
+          ./target/release/ngebuldb --memory --port 5433 &
+          sleep 1
+          cd bench/postgres-ngebul
+          go run . -url "postgres://app@127.0.0.1:5433/app?sslmode=disable" -name NgebulDB -rows 100000 -dur 2s
+      - name: Uji driver Rust tokio-postgres (server dari langkah sebelumnya)
+        run: cd clients/rust && cargo run --release

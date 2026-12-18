@@ -1,0 +1,797 @@
+//! Server protokol PostgreSQL (wire protocol v3).
+//!
+//! Karena bicara "bahasa" PostgreSQL, NgebulDB langsung bisa dipakai dari
+//! driver yang sudah ada: PHP (PDO pgsql), Go (pgx / lib/pq), Rust
+//! (tokio-postgres / sqlx), Node.js (pg), Python (psycopg), dll.
+
+use crate::ast::Statement;
+use crate::engine::{Database, DbError, QueryResult, TxId};
+use crate::parser::parse_sql;
+use crate::value::{coerce, DataType, Value};
+use crate::wal::Wal;
+use std::collections::HashMap;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------
+// State bersama & penguncian
+// ---------------------------------------------------------------------------
+//
+//  * SELECT jalan paralel lewat read-lock.
+//  * Statement tulis memegang write-lock hanya selama statement itu (mikrodetik),
+//    bukan selama transaksi, sehingga banyak transaksi bisa berjalan bersamaan.
+//  * Bila baris yang mau ditulis sedang dikunci transaksi lain, koneksi menunggu
+//    transaksi itu selesai lalu mengulang statement (seperti row lock PostgreSQL).
+//  * Deadlock (A menunggu B, B menunggu A) dideteksi dan salah satu dibatalkan.
+
+pub struct Shared {
+    db: RwLock<Database>,
+    wal: Option<Arc<Wal>>,
+    /// Graf tunggu: transaksi -> transaksi yang ditunggu.
+    waits: Mutex<HashMap<TxId, TxId>>,
+    cv: Condvar,
+    password: Option<String>,
+    next_id: AtomicU64,
+}
+
+impl Shared {
+    pub fn new(mut db: Database, password: Option<String>) -> Arc<Shared> {
+        let wal = db.wal_handle();
+        Arc::new(Shared {
+            db: RwLock::new(db),
+            wal,
+            waits: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            password,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Database> {
+        self.db.write().unwrap_or_else(|e| e.into_inner())
+    }
+    fn read(&self) -> RwLockReadGuard<'_, Database> {
+        self.db.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn new_tx(&self) -> TxId {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Tunggu sampai transaksi `other` selesai. Error 40P01 jika terjadi deadlock.
+    fn wait_for(&self, me: TxId, other: TxId) -> Result<(), DbError> {
+        let mut g = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = other;
+        for _ in 0..100_000 {
+            if cur == me {
+                return Err(DbError::new(
+                    "40P01",
+                    "deadlock terdeteksi, transaksi dibatalkan",
+                ));
+            }
+            match g.get(&cur) {
+                Some(n) => cur = *n,
+                None => break,
+            }
+        }
+        g.insert(me, other);
+        while self.read().is_active(other) {
+            g = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        g.remove(&me);
+        Ok(())
+    }
+
+    /// Jalankan statement tulis; WAL ditulis SETELAH lock dilepas (group commit).
+    fn exec_write(&self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
+        let (r, seq) = {
+            let mut db = self.write();
+            let r = db.execute(stmt, tx);
+            (r, db.last_commit_seq())
+        };
+        if let Some(w) = &self.wal {
+            w.flush(seq)
+                .map_err(|e| DbError::new("58030", format!("gagal menulis WAL: {}", e)))?;
+        }
+        r
+    }
+
+    fn notify(&self) {
+        let _g = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+}
+
+pub fn serve(addr: &str, shared: Arc<Shared>) -> io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    eprintln!("NgebulDB siap di {} (protokol PostgreSQL)", addr);
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let _ = stream.set_nodelay(true);
+            let id = shared.new_tx();
+            let mut conn = match Conn::new(stream, shared, id) {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let _ = conn.run();
+            conn.cleanup();
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Koneksi
+// ---------------------------------------------------------------------------
+
+struct Prepared {
+    stmt: Option<Statement>,
+    param_types: Vec<DataType>,
+}
+
+struct Portal {
+    stmt: Option<Statement>,
+    result_formats: Vec<i16>,
+}
+
+struct Conn {
+    reader: BufReader<TcpStream>,
+    writer: BufWriter<TcpStream>,
+    shared: Arc<Shared>,
+    id: u64,
+    /// ID transaksi saat ini (baru setiap BEGIN, tidak pernah dipakai ulang).
+    tx: TxId,
+    statements: HashMap<String, Prepared>,
+    portals: HashMap<String, Portal>,
+    in_txn: bool,
+    txn_failed: bool,
+    skip_until_sync: bool,
+}
+
+/// Pembaca isi pesan.
+struct Body<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Body<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Body { b, pos: 0 }
+    }
+    fn bad() -> DbError {
+        DbError::new("08P01", "pesan protokol tidak valid")
+    }
+    fn i16(&mut self) -> Result<i16, DbError> {
+        let s = self.b.get(self.pos..self.pos + 2).ok_or_else(Self::bad)?;
+        self.pos += 2;
+        Ok(i16::from_be_bytes([s[0], s[1]]))
+    }
+    fn i32(&mut self) -> Result<i32, DbError> {
+        let s = self.b.get(self.pos..self.pos + 4).ok_or_else(Self::bad)?;
+        self.pos += 4;
+        Ok(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    fn byte(&mut self) -> Result<u8, DbError> {
+        let v = *self.b.get(self.pos).ok_or_else(Self::bad)?;
+        self.pos += 1;
+        Ok(v)
+    }
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], DbError> {
+        let s = self.b.get(self.pos..self.pos + n).ok_or_else(Self::bad)?;
+        self.pos += n;
+        Ok(s)
+    }
+    fn cstr(&mut self) -> Result<String, DbError> {
+        let rest = &self.b[self.pos.min(self.b.len())..];
+        let end = rest.iter().position(|&c| c == 0).ok_or_else(Self::bad)?;
+        let s = String::from_utf8_lossy(&rest[..end]).into_owned();
+        self.pos += end + 1;
+        Ok(s)
+    }
+}
+
+fn put_msg(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn put_cstr(b: &mut Vec<u8>, s: &str) {
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+}
+
+fn fmt_at(codes: &[i16], i: usize) -> i16 {
+    match codes.len() {
+        0 => 0,
+        1 => codes[0],
+        _ => codes.get(i).copied().unwrap_or(0),
+    }
+}
+
+fn row_description(cols: &[(String, DataType)], formats: &[i16]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(cols.len() * 32);
+    b.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+    for (i, (name, t)) in cols.iter().enumerate() {
+        put_cstr(&mut b, name);
+        b.extend_from_slice(&0i32.to_be_bytes()); // table oid
+        b.extend_from_slice(&0i16.to_be_bytes()); // attr number
+        b.extend_from_slice(&t.pg_oid().to_be_bytes());
+        b.extend_from_slice(&t.pg_len().to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+        b.extend_from_slice(&fmt_at(formats, i).to_be_bytes());
+    }
+    b
+}
+
+fn encode_value(b: &mut Vec<u8>, v: &Value, t: DataType, fmt: i16) {
+    if v.is_null() {
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        return;
+    }
+    let v = if v.dtype() == Some(t) {
+        std::borrow::Cow::Borrowed(v)
+    } else {
+        std::borrow::Cow::Owned(coerce(v.clone(), t).unwrap_or_else(|_| v.clone()))
+    };
+    let mut put = |bytes: &[u8]| {
+        b.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+        b.extend_from_slice(bytes);
+    };
+    if fmt == 1 {
+        match &*v {
+            Value::Int(i) => put(&i.to_be_bytes()),
+            Value::Float(f) => put(&f.to_be_bytes()),
+            Value::Bool(x) => put(&[*x as u8]),
+            Value::Text(s) => put(s.as_bytes()),
+            Value::Null => unreachable!(),
+        }
+    } else {
+        match &*v {
+            Value::Int(i) => {
+                let mut buf = [0u8; 20];
+                let s = fmt_i64(*i, &mut buf);
+                put(s)
+            }
+            Value::Text(s) => put(s.as_bytes()),
+            other => put(other.to_text().unwrap_or_default().as_bytes()),
+        }
+    }
+}
+
+/// Format i64 ke desimal tanpa alokasi (hot path saat kirim jutaan baris).
+fn fmt_i64(v: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut n = v.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
+fn decode_param(raw: Option<&[u8]>, fmt: i16, t: DataType) -> Result<Value, DbError> {
+    let Some(raw) = raw else {
+        return Ok(Value::Null);
+    };
+    let bad = || {
+        DbError::new(
+            "22P02",
+            format!("parameter tidak valid untuk tipe {}", t.sql_name()),
+        )
+    };
+    if fmt == 1 {
+        return Ok(match t {
+            DataType::Int => match raw.len() {
+                2 => Value::Int(i16::from_be_bytes([raw[0], raw[1]]) as i64),
+                4 => Value::Int(i32::from_be_bytes(raw.try_into().unwrap()) as i64),
+                8 => Value::Int(i64::from_be_bytes(raw.try_into().unwrap())),
+                _ => return Err(bad()),
+            },
+            DataType::Float => match raw.len() {
+                4 => Value::Float(f32::from_be_bytes(raw.try_into().unwrap()) as f64),
+                8 => Value::Float(f64::from_be_bytes(raw.try_into().unwrap())),
+                _ => return Err(bad()),
+            },
+            DataType::Bool => Value::Bool(raw.first().copied().unwrap_or(0) != 0),
+            DataType::Text => Value::Text(String::from_utf8(raw.to_vec()).map_err(|_| bad())?),
+        });
+    }
+    let s = String::from_utf8(raw.to_vec()).map_err(|_| bad())?;
+    if t == DataType::Text {
+        return Ok(Value::Text(s));
+    }
+    if t == DataType::Bool && s.is_empty() {
+        return Ok(Value::Bool(false)); // PHP mengirim false sebagai ""
+    }
+    coerce(Value::Text(s), t).map_err(|m| DbError::new("22P02", m))
+}
+
+impl Conn {
+    fn new(stream: TcpStream, shared: Arc<Shared>, id: u64) -> io::Result<Conn> {
+        Ok(Conn {
+            reader: BufReader::with_capacity(64 * 1024, stream.try_clone()?),
+            writer: BufWriter::with_capacity(64 * 1024, stream),
+            shared,
+            id,
+            tx: id,
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            in_txn: false,
+            txn_failed: false,
+            skip_until_sync: false,
+        })
+    }
+
+    fn cleanup(&mut self) {
+        if self.in_txn {
+            self.shared.write().rollback(self.tx);
+            self.in_txn = false;
+            self.shared.notify();
+        }
+    }
+
+    fn read_i32(&mut self) -> io::Result<i32> {
+        let mut b = [0u8; 4];
+        self.reader.read_exact(&mut b)?;
+        Ok(i32::from_be_bytes(b))
+    }
+
+    fn read_msg(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        let mut tag = [0u8; 1];
+        self.reader.read_exact(&mut tag)?;
+        let len = self.read_i32()?;
+        if !(4..=1 << 30).contains(&len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "panjang pesan tidak valid",
+            ));
+        }
+        let mut body = vec![0u8; len as usize - 4];
+        self.reader.read_exact(&mut body)?;
+        Ok((tag[0], body))
+    }
+
+    fn send(&mut self, tag: u8, body: &[u8]) -> io::Result<()> {
+        let mut m = Vec::with_capacity(body.len() + 5);
+        put_msg(&mut m, tag, body);
+        self.writer.write_all(&m)
+    }
+
+    fn send_error(&mut self, e: &DbError) -> io::Result<()> {
+        let mut b = Vec::new();
+        for (k, v) in [
+            (b'S', "ERROR"),
+            (b'V', "ERROR"),
+            (b'C', e.code),
+            (b'M', e.message.as_str()),
+        ] {
+            b.push(k);
+            put_cstr(&mut b, v);
+        }
+        b.push(0);
+        self.send(b'E', &b)
+    }
+
+    fn ready(&mut self) -> io::Result<()> {
+        let status = if !self.in_txn {
+            b'I'
+        } else if self.txn_failed {
+            b'E'
+        } else {
+            b'T'
+        };
+        self.send(b'Z', &[status])?;
+        self.writer.flush()
+    }
+
+    fn startup(&mut self) -> io::Result<bool> {
+        loop {
+            let len = self.read_i32()?;
+            if !(8..=10_000).contains(&len) {
+                return Ok(false);
+            }
+            let mut body = vec![0u8; len as usize - 4];
+            self.reader.read_exact(&mut body)?;
+            let code = i32::from_be_bytes(body[0..4].try_into().unwrap());
+            match code {
+                80877103 | 80877104 => {
+                    // SSLRequest / GSSENCRequest -> tolak, lanjut tanpa enkripsi
+                    self.writer.write_all(b"N")?;
+                    self.writer.flush()?;
+                }
+                196608 => break,
+                _ => return Ok(false),
+            }
+        }
+        if let Some(pw) = self.shared.password.clone() {
+            self.send(b'R', &3i32.to_be_bytes())?; // minta password cleartext
+            self.writer.flush()?;
+            let (tag, body) = self.read_msg()?;
+            let given = Body::new(&body).cstr().unwrap_or_default();
+            if tag != b'p' || given != pw {
+                self.send_error(&DbError::new("28P01", "autentikasi password gagal"))?;
+                self.writer.flush()?;
+                return Ok(false);
+            }
+        }
+        self.send(b'R', &0i32.to_be_bytes())?;
+        for (k, v) in [
+            ("server_version", "16.0"),
+            ("server_encoding", "UTF8"),
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO, MDY"),
+            ("TimeZone", "UTC"),
+            ("integer_datetimes", "on"),
+            ("standard_conforming_strings", "on"),
+            ("IntervalStyle", "postgres"),
+            ("is_superuser", "on"),
+            ("application_name", ""),
+        ] {
+            let mut b = Vec::new();
+            put_cstr(&mut b, k);
+            put_cstr(&mut b, v);
+            self.send(b'S', &b)?;
+        }
+        let mut k = Vec::new();
+        k.extend_from_slice(&(self.id as i32).to_be_bytes());
+        k.extend_from_slice(&0i32.to_be_bytes());
+        self.send(b'K', &k)?;
+        self.ready()?;
+        Ok(true)
+    }
+
+    fn run(&mut self) -> io::Result<()> {
+        if !self.startup()? {
+            return Ok(());
+        }
+        loop {
+            let (tag, body) = self.read_msg()?;
+            if self.skip_until_sync && !matches!(tag, b'S' | b'X') {
+                continue;
+            }
+            let res = match tag {
+                b'Q' => {
+                    self.simple_query(&body)?;
+                    continue;
+                }
+                b'P' => self.parse(&body),
+                b'B' => self.bind(&body),
+                b'D' => self.describe(&body),
+                b'E' => self.execute(&body),
+                b'C' => self.close(&body),
+                b'S' => {
+                    self.skip_until_sync = false;
+                    self.ready()?;
+                    continue;
+                }
+                b'H' => {
+                    self.writer.flush()?;
+                    continue;
+                }
+                b'X' => return Ok(()),
+                _ => Err(DbError::new(
+                    "08P01",
+                    format!("tipe pesan '{}' tidak didukung", tag as char),
+                )),
+            };
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(e) => {
+                    self.send_error(&e)?;
+                    self.skip_until_sync = true;
+                }
+            }
+        }
+    }
+
+    /// Jalankan satu statement dengan aturan kunci/transaksi yang tepat.
+    fn run_stmt(&mut self, stmt: &Statement) -> Result<QueryResult, DbError> {
+        let sh = self.shared.clone();
+        match stmt {
+            Statement::Deallocate(name) => {
+                match name {
+                    Some(n) => {
+                        self.statements.remove(n);
+                    }
+                    None => self.statements.clear(),
+                }
+                Ok(QueryResult {
+                    columns: None,
+                    rows: vec![],
+                    tag: "DEALLOCATE".into(),
+                })
+            }
+            Statement::Begin => {
+                if !self.in_txn {
+                    self.tx = sh.new_tx();
+                    self.in_txn = true;
+                    self.txn_failed = false;
+                }
+                let r = sh.write().begin(self.tx);
+                Ok(r)
+            }
+            Statement::Commit | Statement::Rollback => {
+                let r = sh.exec_write(stmt, self.tx);
+                if self.in_txn {
+                    self.in_txn = false;
+                    self.txn_failed = false;
+                    self.tx = sh.new_tx();
+                    sh.notify();
+                }
+                r
+            }
+            s if s.is_read_only() => {
+                let r = {
+                    let db = sh.read();
+                    if self.in_txn && db.transaction_failed(self.tx) {
+                        Err(DbError::new(
+                            "25P02",
+                            "transaksi sudah gagal, perintah diabaikan sampai ROLLBACK",
+                        ))
+                    } else {
+                        db.execute_read(s, self.tx)
+                    }
+                };
+                if r.is_err() && self.in_txn {
+                    sh.write().mark_failed(self.tx);
+                    self.txn_failed = true;
+                }
+                r
+            }
+            s => loop {
+                let r = sh.exec_write(s, self.tx);
+                match r {
+                    Err(e) if e.wait_for.is_some() => {
+                        if let Err(d) = sh.wait_for(self.tx, e.wait_for.unwrap()) {
+                            if self.in_txn {
+                                sh.write().mark_failed(self.tx);
+                                self.txn_failed = true;
+                            }
+                            return Err(d);
+                        }
+                    }
+                    r => {
+                        if r.is_err() && self.in_txn {
+                            self.txn_failed = true;
+                        }
+                        return r;
+                    }
+                }
+            },
+        }
+    }
+
+    fn send_rows(&mut self, r: &QueryResult, formats: &[i16]) -> io::Result<()> {
+        let Some(cols) = &r.columns else {
+            return Ok(());
+        };
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut row_body = Vec::with_capacity(256);
+        for row in &r.rows {
+            row_body.clear();
+            row_body.extend_from_slice(&(row.len() as i16).to_be_bytes());
+            for (i, v) in row.iter().enumerate() {
+                encode_value(&mut row_body, v, cols[i].1, fmt_at(formats, i));
+            }
+            put_msg(&mut buf, b'D', &row_body);
+            if buf.len() > 60 * 1024 {
+                self.writer.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+        self.writer.write_all(&buf)
+    }
+
+    fn simple_query(&mut self, body: &[u8]) -> io::Result<()> {
+        let sql = Body::new(body).cstr().unwrap_or_default();
+        match parse_sql(&sql) {
+            Err(e) => self.send_error(&DbError::new("42601", e))?,
+            Ok(stmts) if stmts.is_empty() => self.send(b'I', &[])?,
+            Ok(stmts) => {
+                for s in &stmts {
+                    if s.max_param() > 0 {
+                        self.send_error(&DbError::new(
+                            "08P01",
+                            "parameter $n hanya bisa dipakai lewat prepared statement",
+                        ))?;
+                        break;
+                    }
+                    match self.run_stmt(s) {
+                        Ok(r) => {
+                            if let Some(cols) = &r.columns {
+                                let d = row_description(cols, &[]);
+                                self.send(b'T', &d)?;
+                                self.send_rows(&r, &[])?;
+                            }
+                            let mut t = Vec::new();
+                            put_cstr(&mut t, &r.tag);
+                            self.send(b'C', &t)?;
+                        }
+                        Err(e) => {
+                            self.send_error(&e)?;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.ready()
+    }
+
+    // -- Extended query protocol (prepared statement) --
+    // Hasil luar: Err(DbError) = kirim error ke klien; Ok(Err(io)) = koneksi putus.
+
+    fn parse(&mut self, body: &[u8]) -> Result<io::Result<()>, DbError> {
+        let mut b = Body::new(body);
+        let name = b.cstr()?;
+        let sql = b.cstr()?;
+        let n = b.i16()?.max(0) as usize;
+        let mut oids = Vec::with_capacity(n);
+        for _ in 0..n {
+            oids.push(b.i32()?);
+        }
+        let mut stmts = parse_sql(&sql).map_err(|e| DbError::new("42601", e))?;
+        if stmts.len() > 1 {
+            return Err(DbError::new(
+                "42601",
+                "prepared statement hanya boleh berisi satu perintah",
+            ));
+        }
+        let stmt = stmts.pop();
+        let count = stmt.as_ref().map_or(0, |s| s.max_param()).max(oids.len());
+        let mut types = match &stmt {
+            Some(s) => self.shared.read().infer_param_types(s, count),
+            None => vec![DataType::Text; count],
+        };
+        for (i, oid) in oids.iter().enumerate() {
+            if let Some(t) = DataType::from_oid(*oid) {
+                types[i] = t;
+            }
+        }
+        self.statements.insert(
+            name,
+            Prepared {
+                stmt,
+                param_types: types,
+            },
+        );
+        Ok(self.send(b'1', &[]))
+    }
+
+    fn bind(&mut self, body: &[u8]) -> Result<io::Result<()>, DbError> {
+        let mut b = Body::new(body);
+        let portal = b.cstr()?;
+        let name = b.cstr()?;
+        let nf = b.i16()?.max(0) as usize;
+        let mut pfmt = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            pfmt.push(b.i16()?);
+        }
+        let np = b.i16()?.max(0) as usize;
+        let prep = self.statements.get(&name).ok_or_else(|| {
+            DbError::new(
+                "26000",
+                format!("prepared statement \"{}\" tidak ada", name),
+            )
+        })?;
+        let mut values = Vec::with_capacity(np);
+        for i in 0..np {
+            let len = b.i32()?;
+            let raw = if len < 0 {
+                None
+            } else {
+                Some(b.bytes(len as usize)?)
+            };
+            let t = prep.param_types.get(i).copied().unwrap_or(DataType::Text);
+            values.push(decode_param(raw, fmt_at(&pfmt, i), t)?);
+        }
+        let nr = b.i16()?.max(0) as usize;
+        let mut result_formats = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            result_formats.push(b.i16()?);
+        }
+        let stmt = match &prep.stmt {
+            Some(s) => Some(
+                s.bind_params(&values)
+                    .map_err(|e| DbError::new("08P01", e))?,
+            ),
+            None => None,
+        };
+        self.portals.insert(
+            portal,
+            Portal {
+                stmt,
+                result_formats,
+            },
+        );
+        Ok(self.send(b'2', &[]))
+    }
+
+    fn describe(&mut self, body: &[u8]) -> Result<io::Result<()>, DbError> {
+        let mut b = Body::new(body);
+        let kind = b.byte()?;
+        let name = b.cstr()?;
+        let (stmt, formats) = if kind == b'S' {
+            let p = self.statements.get(&name).ok_or_else(|| {
+                DbError::new(
+                    "26000",
+                    format!("prepared statement \"{}\" tidak ada", name),
+                )
+            })?;
+            let mut d = Vec::new();
+            d.extend_from_slice(&(p.param_types.len() as i16).to_be_bytes());
+            for t in &p.param_types {
+                d.extend_from_slice(&t.pg_oid().to_be_bytes());
+            }
+            let stmt = p.stmt.clone();
+            if let Err(e) = self.send(b't', &d) {
+                return Ok(Err(e));
+            }
+            (stmt, vec![])
+        } else {
+            let p = self
+                .portals
+                .get(&name)
+                .ok_or_else(|| DbError::new("34000", format!("portal \"{}\" tidak ada", name)))?;
+            (p.stmt.clone(), p.result_formats.clone())
+        };
+        let cols = match &stmt {
+            Some(s) => self.shared.read().describe(s)?,
+            None => None,
+        };
+        Ok(match cols {
+            Some(c) => self.send(b'T', &row_description(&c, &formats)),
+            None => self.send(b'n', &[]),
+        })
+    }
+
+    fn execute(&mut self, body: &[u8]) -> Result<io::Result<()>, DbError> {
+        let mut b = Body::new(body);
+        let name = b.cstr()?;
+        let p = self
+            .portals
+            .get(&name)
+            .ok_or_else(|| DbError::new("34000", format!("portal \"{}\" tidak ada", name)))?;
+        let Some(stmt) = p.stmt.clone() else {
+            return Ok(self.send(b'I', &[]));
+        };
+        let formats = p.result_formats.clone();
+        let r = self.run_stmt(&stmt)?;
+        if let Err(e) = self.send_rows(&r, &formats) {
+            return Ok(Err(e));
+        }
+        let mut t = Vec::new();
+        put_cstr(&mut t, &r.tag);
+        Ok(self.send(b'C', &t))
+    }
+
+    fn close(&mut self, body: &[u8]) -> Result<io::Result<()>, DbError> {
+        let mut b = Body::new(body);
+        let kind = b.byte()?;
+        let name = b.cstr()?;
+        if kind == b'S' {
+            self.statements.remove(&name);
+        } else {
+            self.portals.remove(&name);
+        }
+        Ok(self.send(b'3', &[]))
+    }
+}

@@ -1,0 +1,2120 @@
+//! Engine: katalog tabel, penyimpanan baris, index, transaksi (MVCC ringan),
+//! write-ahead log, dan eksekusi query.
+//!
+//! Model transaksi (mirip default PostgreSQL, READ COMMITTED):
+//!  * Data diubah langsung di tempat, tetapi versi sebelum transaksi
+//!    ("before image") disimpan di `Table::dirty`.
+//!  * Transaksi lain tetap membaca versi sebelum (tidak ada dirty read).
+//!  * Dua transaksi yang menulis baris yang sama: yang belakangan menunggu
+//!    (row-level lock), lalu statement-nya diulang setelah yang pertama selesai.
+//!  * Transaksi yang menyentuh baris berbeda berjalan paralel.
+
+use crate::ast::*;
+use crate::expr::*;
+use crate::parser::parse_sql;
+use crate::value::*;
+use crate::wal::{decode_record, LogEntry, TxnEncoder, Wal};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::ops::Bound;
+use std::path::Path;
+use std::sync::Arc;
+
+pub type TxId = u64;
+
+// ---------------------------------------------------------------------------
+// Error & hasil
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct DbError {
+    /// Kode SQLSTATE (standar PostgreSQL), mis. 42P01 = tabel tidak ada.
+    pub code: &'static str,
+    pub message: String,
+    /// Diisi bila statement harus menunggu transaksi lain selesai lalu diulang.
+    pub wait_for: Option<TxId>,
+}
+
+impl DbError {
+    pub fn new(code: &'static str, msg: impl Into<String>) -> DbError {
+        DbError {
+            code,
+            message: msg.into(),
+            wait_for: None,
+        }
+    }
+    fn wait(tx: TxId) -> DbError {
+        DbError {
+            code: "40001",
+            message: "baris sedang dikunci transaksi lain".into(),
+            wait_for: Some(tx),
+        }
+    }
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+fn syntax(msg: String) -> DbError {
+    DbError::new("42601", msg)
+}
+
+fn no_table(name: &str) -> DbError {
+    DbError::new("42P01", format!("tabel \"{}\" tidak ada", name))
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    /// Some(..) jika query menghasilkan baris (SELECT / RETURNING).
+    pub columns: Option<Vec<(String, DataType)>>,
+    pub rows: Vec<Vec<Value>>,
+    /// Command tag, mis. "SELECT 3" atau "INSERT 0 1".
+    pub tag: String,
+}
+
+impl QueryResult {
+    fn command(tag: impl Into<String>) -> QueryResult {
+        QueryResult {
+            columns: None,
+            rows: vec![],
+            tag: tag.into(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tabel & index
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    pub dtype: DataType,
+    pub not_null: bool,
+    pub primary_key: bool,
+    pub auto_increment: bool,
+}
+
+/// Index sekunder berbasis B-Tree: mendukung pencarian = dan rentang (<, >, BETWEEN).
+pub(crate) struct Index {
+    name: String,
+    col: usize,
+    set: BTreeSet<(Key, usize)>,
+}
+
+pub struct Table {
+    id: u64,
+    pub name: String,
+    pub columns: Vec<Column>,
+    /// Versi terbaru tiap baris (None = slot kosong / terhapus).
+    rows: Vec<Option<Vec<Value>>>,
+    /// ID baris yang stabil (dipakai WAL), sejajar dengan `rows`.
+    rowids: Vec<u64>,
+    next_rowid: u64,
+    live: usize,
+    dead: usize,
+    pk: Option<usize>,
+    /// Index primary key berbasis hash: pencarian O(1).
+    pk_index: HashMap<Key, usize>,
+    indexes: Vec<Index>,
+    next_serial: i64,
+    /// Baris yang sedang diubah transaksi: slot -> (pemilik, versi sebelum transaksi).
+    dirty: HashMap<usize, (TxId, Option<Vec<Value>>)>,
+}
+
+enum Access {
+    FullScan,
+    Slots(Vec<usize>),
+}
+
+impl Table {
+    fn new(id: u64, name: String, columns: Vec<Column>) -> Table {
+        let pk = columns.iter().position(|c| c.primary_key);
+        Table {
+            id,
+            name,
+            columns,
+            rows: Vec::new(),
+            rowids: Vec::new(),
+            next_rowid: 1,
+            live: 0,
+            dead: 0,
+            pk,
+            pk_index: HashMap::new(),
+            indexes: Vec::new(),
+            next_serial: 1,
+            dirty: HashMap::new(),
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.live
+    }
+
+    fn col_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+
+    fn index_add(&mut self, slot: usize, row: &[Value]) {
+        if let Some(pk) = self.pk {
+            self.pk_index.insert(row[pk].key(), slot);
+        }
+        for idx in &mut self.indexes {
+            idx.set.insert((row[idx.col].key(), slot));
+        }
+    }
+
+    /// Hapus entri index milik `row` kecuali yang kuncinya sama dengan `keep`.
+    fn remove_keys_not_in(&mut self, slot: usize, row: &[Value], keep: Option<&[Value]>) {
+        if let Some(pk) = self.pk {
+            let k = row[pk].key();
+            if keep.map_or(true, |kp| kp[pk].key() != k) && self.pk_index.get(&k) == Some(&slot) {
+                self.pk_index.remove(&k);
+            }
+        }
+        for idx in &mut self.indexes {
+            let k = row[idx.col].key();
+            if keep.map_or(true, |kp| kp[idx.col].key() != k) {
+                idx.set.remove(&(k, slot));
+            }
+        }
+    }
+
+    /// Versi baris yang terlihat oleh transaksi `tx`.
+    #[inline]
+    fn visible(&self, slot: usize, tx: TxId) -> Option<&[Value]> {
+        if !self.dirty.is_empty() {
+            if let Some((owner, before)) = self.dirty.get(&slot) {
+                if *owner != tx {
+                    return before.as_deref();
+                }
+            }
+        }
+        self.rows[slot].as_deref()
+    }
+
+    /// Jika slot sedang dikunci transaksi lain, kembalikan ID-nya.
+    #[inline]
+    fn conflict(&self, slot: usize, tx: TxId) -> Option<TxId> {
+        match self.dirty.get(&slot) {
+            Some((owner, _)) if *owner != tx => Some(*owner),
+            _ => None,
+        }
+    }
+
+    fn other_owner(&self, tx: TxId) -> Option<TxId> {
+        self.dirty.values().map(|(o, _)| *o).find(|o| *o != tx)
+    }
+
+    /// Tambah baris mentah (tanpa transaksi), dipakai insert & replay WAL.
+    fn push_row(&mut self, row: Vec<Value>, rowid: u64) -> usize {
+        let slot = self.rows.len();
+        for (ci, c) in self.columns.iter().enumerate() {
+            if let (true, Value::Int(v)) = (c.auto_increment, &row[ci]) {
+                self.next_serial = self.next_serial.max(v.saturating_add(1));
+            }
+        }
+        self.index_add(slot, &row);
+        self.rows.push(Some(row));
+        self.rowids.push(rowid);
+        self.next_rowid = self.next_rowid.max(rowid + 1);
+        self.live += 1;
+        slot
+    }
+
+    fn raw_update(&mut self, slot: usize, new: Vec<Value>) {
+        if let Some(old) = self.rows[slot].take() {
+            self.remove_keys_not_in(slot, &old, None);
+        }
+        self.push_serial(&new);
+        self.index_add(slot, &new);
+        self.rows[slot] = Some(new);
+    }
+
+    fn raw_delete(&mut self, slot: usize) {
+        if let Some(old) = self.rows[slot].take() {
+            self.remove_keys_not_in(slot, &old, None);
+            self.live -= 1;
+            self.dead += 1;
+        }
+    }
+
+    fn push_serial(&mut self, row: &[Value]) {
+        for (ci, c) in self.columns.iter().enumerate() {
+            if let (true, Value::Int(v)) = (c.auto_increment, &row[ci]) {
+                self.next_serial = self.next_serial.max(v.saturating_add(1));
+            }
+        }
+    }
+
+    // --- operasi di dalam transaksi ---
+
+    fn tx_insert(&mut self, tx: TxId, row: Vec<Value>) -> usize {
+        let rowid = self.next_rowid;
+        let slot = self.push_row(row, rowid);
+        self.dirty.insert(slot, (tx, None));
+        slot
+    }
+
+    /// Mengembalikan true bila slot baru pertama kali disentuh transaksi ini.
+    fn tx_update(&mut self, tx: TxId, slot: usize, new: Vec<Value>) -> bool {
+        let old = self.rows[slot]
+            .take()
+            .expect("baris yang di-update harus ada");
+        let newly = if let Some((_, before)) = self.dirty.get(&slot) {
+            // versi `old` hanya milik transaksi ini: buang index-nya bila berbeda dari versi awal
+            let before = before.clone();
+            self.remove_keys_not_in(slot, &old, before.as_deref());
+            false
+        } else {
+            // simpan versi lama; index-nya dipertahankan agar pembaca lain tetap menemukannya
+            self.dirty.insert(slot, (tx, Some(old)));
+            true
+        };
+        self.push_serial(&new);
+        self.index_add(slot, &new);
+        self.rows[slot] = Some(new);
+        newly
+    }
+
+    fn tx_delete(&mut self, tx: TxId, slot: usize) -> bool {
+        let Some(old) = self.rows[slot].take() else {
+            return false;
+        };
+        self.live -= 1;
+        if let Some((_, before)) = self.dirty.get(&slot) {
+            let before = before.clone();
+            self.remove_keys_not_in(slot, &old, before.as_deref());
+            false
+        } else {
+            self.dirty.insert(slot, (tx, Some(old)));
+            true
+        }
+    }
+
+    /// Selesaikan slot saat COMMIT: buang index versi lama yang sudah tidak berlaku.
+    fn commit_slot(&mut self, slot: usize) {
+        let Some((_, before)) = self.dirty.remove(&slot) else {
+            return;
+        };
+        let cur = self.rows[slot].take();
+        if let Some(b) = &before {
+            self.remove_keys_not_in(slot, b, cur.as_deref());
+        }
+        if let Some(c) = &cur {
+            self.index_add(slot, c);
+        } else {
+            self.dead += 1;
+        }
+        self.rows[slot] = cur;
+    }
+
+    /// Kembalikan slot ke versi sebelum transaksi (ROLLBACK).
+    fn rollback_slot(&mut self, slot: usize) {
+        let Some((_, before)) = self.dirty.remove(&slot) else {
+            return;
+        };
+        let cur = self.rows[slot].take();
+        if let Some(c) = &cur {
+            self.remove_keys_not_in(slot, c, before.as_deref());
+        }
+        match (&cur, &before) {
+            (Some(_), None) => {
+                self.live -= 1;
+                self.dead += 1;
+            }
+            (None, Some(_)) => self.live += 1,
+            _ => {}
+        }
+        if let Some(b) = &before {
+            self.index_add(slot, b);
+        }
+        self.rows[slot] = before;
+    }
+
+    /// Buang slot kosong bekas DELETE lalu bangun ulang index.
+    fn maybe_compact(&mut self) {
+        if !self.dirty.is_empty() || self.dead < 4096 || self.dead < self.live {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        let rowids = std::mem::take(&mut self.rowids);
+        self.pk_index.clear();
+        for idx in &mut self.indexes {
+            idx.set.clear();
+        }
+        self.live = 0;
+        self.dead = 0;
+        for (r, id) in rows.into_iter().zip(rowids) {
+            if let Some(r) = r {
+                self.push_row(r, id);
+            }
+        }
+    }
+
+    /// Pilih cara akses: lewat index jika WHERE mengandung kolom ter-index.
+    fn choose_access(&self, filter: Option<&Expr>) -> Access {
+        let Some(filter) = filter else {
+            return Access::FullScan;
+        };
+        let mut conjuncts = Vec::new();
+        split_and(filter, &mut conjuncts);
+
+        // 1) primary key: col = nilai  atau  col IN (...)
+        if let Some(pk) = self.pk {
+            let dtype = self.columns[pk].dtype;
+            for c in &conjuncts {
+                if let Some((col, BinOp::Eq, v)) = column_vs_literal(c) {
+                    if col == pk {
+                        return match coerce(v.clone(), dtype) {
+                            Ok(v) => Access::Slots(
+                                self.pk_index.get(&v.key()).copied().into_iter().collect(),
+                            ),
+                            Err(_) => Access::FullScan,
+                        };
+                    }
+                }
+                if let Expr::InList(e, list, false) = c {
+                    if matches!(**e, Expr::ColumnIdx(i) if i == pk) {
+                        let mut slots = Vec::new();
+                        let mut ok = true;
+                        for item in list {
+                            match item {
+                                Expr::Literal(v) => {
+                                    if let Ok(v) = coerce(v.clone(), dtype) {
+                                        if let Some(s) = self.pk_index.get(&v.key()) {
+                                            slots.push(*s);
+                                        }
+                                    }
+                                }
+                                _ => ok = false,
+                            }
+                        }
+                        if ok {
+                            slots.sort_unstable();
+                            slots.dedup();
+                            return Access::Slots(slots);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) index B-Tree sekunder: =, <, <=, >, >=
+        for c in &conjuncts {
+            let Some((col, op, v)) = column_vs_literal(c) else {
+                continue;
+            };
+            let Some(idx) = self.indexes.iter().find(|i| i.col == col) else {
+                continue;
+            };
+            if v.is_null() {
+                return Access::Slots(vec![]);
+            }
+            let Ok(v) = coerce(v.clone(), self.columns[col].dtype) else {
+                continue;
+            };
+            let k = v.key();
+            let range: (Bound<(Key, usize)>, Bound<(Key, usize)>) = match op {
+                BinOp::Eq => (
+                    Bound::Included((k.clone(), 0)),
+                    Bound::Included((k, usize::MAX)),
+                ),
+                BinOp::Gt => (Bound::Excluded((k, usize::MAX)), Bound::Unbounded),
+                BinOp::Ge => (Bound::Included((k, 0)), Bound::Unbounded),
+                BinOp::Lt => (Bound::Unbounded, Bound::Excluded((k, 0))),
+                BinOp::Le => (Bound::Unbounded, Bound::Included((k, usize::MAX))),
+                _ => continue,
+            };
+            let mut slots: Vec<usize> = idx.set.range(range).map(|(_, s)| *s).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            return Access::Slots(slots);
+        }
+        Access::FullScan
+    }
+
+    /// Scan paralel multi-core. Tiap thread mengisi state-nya sendiri (`init`),
+    /// hasil per thread dikembalikan untuk digabung pemanggil.
+    fn par_scan<'a, P: Send>(
+        &'a self,
+        tx: TxId,
+        filter: Option<&Expr>,
+        init: impl Fn() -> P + Sync,
+        feed: impl Fn(&mut P, usize, &'a [Value]) -> Result<(), DbError> + Sync,
+    ) -> Result<Vec<P>, DbError> {
+        let slots = match self.choose_access(filter) {
+            Access::FullScan => None,
+            Access::Slots(v) => Some(v),
+        };
+        let n = slots.as_ref().map_or(self.rows.len(), |v| v.len());
+        let threads = if n >= PARALLEL_MIN_ROWS {
+            std::thread::available_parallelism()
+                .map(|x| x.get())
+                .unwrap_or(1)
+                .clamp(1, 16)
+        } else {
+            1
+        };
+        let chunk = n.div_ceil(threads).max(1);
+        let slots_ref = slots.as_deref();
+        let run = |start: usize, end: usize| -> Result<P, DbError> {
+            let mut p = init();
+            for i in start..end {
+                let slot = match slots_ref {
+                    Some(v) => v[i],
+                    None => i,
+                };
+                let Some(row) = self.visible(slot, tx) else {
+                    continue;
+                };
+                if let Some(f) = filter {
+                    if eval_cow(f, row)?.truthy() != Some(true) {
+                        continue;
+                    }
+                }
+                feed(&mut p, slot, row)?;
+            }
+            Ok(p)
+        };
+        if threads == 1 {
+            return Ok(vec![run(0, n)?]);
+        }
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..n)
+                .step_by(chunk)
+                .map(|start| {
+                    let run = &run;
+                    sc.spawn(move || run(start, (start + chunk).min(n)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("thread scan panik"))
+                .collect()
+        })
+    }
+
+    /// Panggil `f` untuk setiap baris (versi yang terlihat oleh `tx`) yang cocok dengan filter.
+    /// `f` mengembalikan false untuk berhenti lebih awal (mis. karena LIMIT).
+    fn for_each_match<'a>(
+        &'a self,
+        tx: TxId,
+        filter: Option<&Expr>,
+        mut f: impl FnMut(usize, &'a [Value]) -> Result<bool, DbError>,
+    ) -> Result<(), DbError> {
+        let check = |row: &[Value]| -> Result<bool, DbError> {
+            match filter {
+                None => Ok(true),
+                Some(e) => Ok(eval_cow(e, row)?.truthy() == Some(true)),
+            }
+        };
+        match self.choose_access(filter) {
+            Access::Slots(slots) => {
+                for s in slots {
+                    if let Some(row) = self.visible(s, tx) {
+                        if check(row)? && !f(s, row)? {
+                            break;
+                        }
+                    }
+                }
+            }
+            Access::FullScan if self.dirty.is_empty() => {
+                for (s, row) in self.rows.iter().enumerate() {
+                    if let Some(row) = row {
+                        if check(row)? && !f(s, row)? {
+                            break;
+                        }
+                    }
+                }
+            }
+            Access::FullScan => {
+                for s in 0..self.rows.len() {
+                    if let Some(row) = self.visible(s, tx) {
+                        if check(row)? && !f(s, row)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Database
+// ---------------------------------------------------------------------------
+
+struct SelectPlan<'a> {
+    table: Option<&'a Table>,
+    outputs: Vec<(String, Expr)>,
+    types: Vec<DataType>,
+    filter: Option<Expr>,
+    having: Option<Expr>,
+    aggregate: bool,
+}
+
+/// Ganti setiap pemanggilan agregat di `e` dengan kolom virtual #(ncols + j).
+fn extract_aggregates(e: &Expr, ncols: usize, specs: &mut Vec<OutSpec>) -> Result<Expr, DbError> {
+    let mut e = e.clone();
+    let mut err = None;
+    e.rewrite(&mut |x| {
+        let is_agg = matches!(x, Expr::CountStar)
+            || matches!(x, Expr::Function(n, _) if is_aggregate_name(n));
+        if !is_agg || err.is_some() {
+            return;
+        }
+        if let Expr::Function(_, args) = x {
+            if args
+                .iter()
+                .any(|a| contains_aggregate(a) || has_virtual(a, ncols))
+            {
+                err = Some(DbError::new(
+                    "42803",
+                    "fungsi agregat tidak boleh bersarang",
+                ));
+                return;
+            }
+        }
+        match agg_spec(x) {
+            Ok(spec) => {
+                specs.push(spec);
+                *x = Expr::ColumnIdx(ncols + specs.len() - 1);
+            }
+            Err(e) => err = Some(e),
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(e),
+    }
+}
+
+fn has_virtual(e: &Expr, ncols: usize) -> bool {
+    let mut f = false;
+    e.visit(&mut |x| {
+        if matches!(x, Expr::ColumnIdx(i) if *i >= ncols) {
+            f = true;
+        }
+    });
+    f
+}
+
+/// Catatan undo untuk DDL di dalam transaksi.
+enum Undo {
+    CreateTable(u64, String),
+    DropTable(Table),
+    CreateIndex { table: String, name: String },
+    DropIndex { table: String, index: Index },
+}
+
+#[derive(Default)]
+struct Txn {
+    /// (id tabel, slot) yang diubah transaksi ini.
+    touched: Vec<(u64, usize)>,
+    ddl_undo: Vec<Undo>,
+    ddl_log: Vec<String>,
+    failed: bool,
+}
+
+pub struct Database {
+    tables: HashMap<String, Table>,
+    wal: Option<Arc<Wal>>,
+    txns: HashMap<TxId, Txn>,
+    next_table_id: u64,
+    /// Nomor urut record WAL terakhir yang di-COMMIT.
+    last_commit_seq: u64,
+    /// true: COMMIT langsung menulis WAL ke file. Server mematikannya lalu
+    /// menulis sendiri di luar lock (group commit).
+    auto_flush: bool,
+}
+
+const NO_COLUMNS: &[Column] = &[];
+
+impl Default for Database {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl Database {
+    pub fn in_memory() -> Database {
+        Database {
+            tables: HashMap::new(),
+            wal: None,
+            txns: HashMap::new(),
+            next_table_id: 1,
+            last_commit_seq: 0,
+            auto_flush: true,
+        }
+    }
+
+    /// Buka database dari folder data; WAL diputar ulang untuk memulihkan isi.
+    pub fn open(dir: &Path, fsync: bool) -> Result<Database, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("gagal membuat folder data: {}", e))?;
+        let (wal, records) = Wal::open(&dir.join("ngebul.wal"), fsync)
+            .map_err(|e| format!("gagal membuka WAL: {}", e))?;
+        let mut db = Database::in_memory();
+        // rowid -> slot per tabel, hanya selama replay
+        let mut maps: HashMap<String, HashMap<u64, usize>> = HashMap::new();
+        for (i, rec) in records.iter().enumerate() {
+            let entries =
+                decode_record(rec).map_err(|e| format!("WAL record {} rusak: {}", i, e))?;
+            for entry in entries {
+                let err = |e: String| format!("replay WAL record {} gagal: {}", i, e);
+                match entry {
+                    LogEntry::Sql(sql) => {
+                        maps.clear();
+                        for stmt in parse_sql(&sql).map_err(err)? {
+                            db.execute(&stmt, 0).map_err(|e| err(e.to_string()))?;
+                        }
+                    }
+                    LogEntry::Insert { table, rowid, row } => {
+                        let t = db
+                            .tables
+                            .get_mut(&table)
+                            .ok_or_else(|| err(format!("tabel {} hilang", table)))?;
+                        let map = maps.entry(table).or_insert_with(|| rowid_map(t));
+                        let slot = t.push_row(row, rowid);
+                        map.insert(rowid, slot);
+                    }
+                    LogEntry::Update { table, rowid, row } => {
+                        let t = db
+                            .tables
+                            .get_mut(&table)
+                            .ok_or_else(|| err(format!("tabel {} hilang", table)))?;
+                        let map = maps.entry(table).or_insert_with(|| rowid_map(t));
+                        let slot = *map
+                            .get(&rowid)
+                            .ok_or_else(|| err(format!("rowid {} tidak ada", rowid)))?;
+                        t.raw_update(slot, row);
+                    }
+                    LogEntry::Delete { table, rowid } => {
+                        let t = db
+                            .tables
+                            .get_mut(&table)
+                            .ok_or_else(|| err(format!("tabel {} hilang", table)))?;
+                        let map = maps.entry(table).or_insert_with(|| rowid_map(t));
+                        if let Some(slot) = map.remove(&rowid) {
+                            t.raw_delete(slot);
+                        }
+                    }
+                }
+            }
+        }
+        for t in db.tables.values_mut() {
+            t.maybe_compact();
+        }
+        db.wal = Some(Arc::new(wal));
+        Ok(db)
+    }
+
+    /// Handle WAL untuk group commit oleh server.
+    pub fn wal_handle(&mut self) -> Option<Arc<Wal>> {
+        self.auto_flush = false;
+        self.wal.clone()
+    }
+
+    pub fn last_commit_seq(&self) -> u64 {
+        self.last_commit_seq
+    }
+
+    fn table_name_by_id(&self, id: u64) -> Option<String> {
+        self.tables
+            .values()
+            .find(|t| t.id == id)
+            .map(|t| t.name.clone())
+    }
+
+    pub fn table(&self, name: &str) -> Result<&Table, DbError> {
+        self.tables.get(name).ok_or_else(|| no_table(name))
+    }
+
+    // ------------------------------ transaksi ------------------------------
+
+    pub fn is_active(&self, tx: TxId) -> bool {
+        self.txns.contains_key(&tx)
+    }
+
+    pub fn transaction_failed(&self, tx: TxId) -> bool {
+        self.txns.get(&tx).map_or(false, |t| t.failed)
+    }
+
+    pub fn mark_failed(&mut self, tx: TxId) {
+        if let Some(t) = self.txns.get_mut(&tx) {
+            t.failed = true;
+        }
+    }
+
+    pub fn begin(&mut self, tx: TxId) -> QueryResult {
+        self.txns.entry(tx).or_default();
+        QueryResult::command("BEGIN")
+    }
+
+    /// COMMIT: semua perubahan ditulis ke WAL sebagai SATU record (atomik),
+    /// baru setelah itu terlihat oleh transaksi lain.
+    pub fn commit(&mut self, tx: TxId) -> Result<QueryResult, DbError> {
+        let Some(t) = self.txns.get(&tx) else {
+            return Ok(QueryResult::command("COMMIT"));
+        };
+        if t.failed {
+            self.rollback(tx);
+            return Ok(QueryResult::command("ROLLBACK"));
+        }
+        if let Some(wal) = &self.wal {
+            let mut enc = TxnEncoder::default();
+            for sql in &t.ddl_log {
+                enc.sql(sql);
+            }
+            let mut cur: Option<&Table> = None;
+            for (tid, slot) in &t.touched {
+                if cur.map_or(true, |c| c.id != *tid) {
+                    cur = self.tables.values().find(|tb| tb.id == *tid);
+                }
+                let Some(tb) = cur else { continue };
+                let Some((_, before)) = tb.dirty.get(slot) else {
+                    continue;
+                };
+                let rowid = tb.rowids[*slot];
+                match (before, &tb.rows[*slot]) {
+                    (None, Some(r)) => enc.insert(&tb.name, rowid, r),
+                    (Some(_), Some(r)) => enc.update(&tb.name, rowid, r),
+                    (Some(_), None) => enc.delete(&tb.name, rowid),
+                    (None, None) => {}
+                }
+            }
+            if enc.entries > 0 {
+                let seq = wal.enqueue(&enc.finish());
+                self.last_commit_seq = seq;
+                if self.auto_flush {
+                    if let Err(e) = wal.flush(seq) {
+                        return Err(DbError::new("58030", format!("gagal menulis WAL: {}", e)));
+                    }
+                }
+            }
+        }
+        let t = self.txns.remove(&tx).unwrap();
+        let mut cur: Option<(u64, String)> = None;
+        for (tid, slot) in &t.touched {
+            if cur.as_ref().map_or(true, |c| c.0 != *tid) {
+                cur = self.table_name_by_id(*tid).map(|n| (*tid, n));
+            }
+            if let Some(tb) = cur.as_ref().and_then(|(_, n)| self.tables.get_mut(n)) {
+                tb.commit_slot(*slot);
+            }
+        }
+        if self.txns.is_empty() {
+            for tb in self.tables.values_mut() {
+                tb.maybe_compact();
+            }
+        }
+        Ok(QueryResult::command("COMMIT"))
+    }
+
+    pub fn rollback(&mut self, tx: TxId) -> QueryResult {
+        let Some(t) = self.txns.remove(&tx) else {
+            return QueryResult::command("ROLLBACK");
+        };
+        for u in t.ddl_undo.into_iter().rev() {
+            match u {
+                Undo::CreateTable(id, name) => {
+                    if self.tables.get(&name).map(|x| x.id) == Some(id) {
+                        self.tables.remove(&name);
+                    }
+                }
+                Undo::DropTable(tb) => {
+                    self.tables.insert(tb.name.clone(), tb);
+                }
+                Undo::CreateIndex { table, name } => {
+                    if let Some(tb) = self.tables.get_mut(&table) {
+                        tb.indexes.retain(|i| i.name != name);
+                    }
+                }
+                Undo::DropIndex { table, index } => {
+                    if let Some(tb) = self.tables.get_mut(&table) {
+                        tb.indexes.push(index);
+                    }
+                }
+            }
+        }
+        let mut cur: Option<(u64, String)> = None;
+        for (tid, slot) in t.touched.iter().rev() {
+            if cur.as_ref().map_or(true, |c| c.0 != *tid) {
+                cur = self.table_name_by_id(*tid).map(|n| (*tid, n));
+            }
+            if let Some(tb) = cur.as_ref().and_then(|(_, n)| self.tables.get_mut(n)) {
+                tb.rollback_slot(*slot);
+            }
+        }
+        QueryResult::command("ROLLBACK")
+    }
+
+    fn log_ddl(&mut self, tx: TxId, stmt: &Statement, undo: Undo) {
+        let has_wal = self.wal.is_some();
+        if let Some(t) = self.txns.get_mut(&tx) {
+            if has_wal {
+                t.ddl_log.push(stmt.to_string());
+            }
+            t.ddl_undo.push(undo);
+        }
+    }
+
+    // ------------------------------ eksekusi ------------------------------
+
+    /// Jalankan SQL mentah (bisa berisi beberapa statement). Berguna untuk tes & embed.
+    pub fn run_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>, DbError> {
+        let stmts = parse_sql(sql).map_err(syntax)?;
+        stmts.iter().map(|s| self.execute(s, 0)).collect()
+    }
+
+    /// Jalankan statement apa pun atas nama transaksi/koneksi `tx`.
+    /// Tanpa BEGIN, statement tulis dijalankan sebagai transaksi otomatis (autocommit).
+    pub fn execute(&mut self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
+        match stmt {
+            Statement::Begin => return Ok(self.begin(tx)),
+            Statement::Commit => return self.commit(tx),
+            Statement::Rollback => return Ok(self.rollback(tx)),
+            Statement::Checkpoint => {
+                if !self.txns.is_empty() {
+                    return Err(DbError::new(
+                        "55000",
+                        "CHECKPOINT tidak bisa dijalankan saat ada transaksi aktif",
+                    ));
+                }
+                self.checkpoint()?;
+                return Ok(QueryResult::command("CHECKPOINT"));
+            }
+            _ => {}
+        }
+        if self.transaction_failed(tx) {
+            return Err(DbError::new(
+                "25P02",
+                "transaksi sudah gagal, perintah diabaikan sampai ROLLBACK",
+            ));
+        }
+        if stmt.is_read_only() {
+            let r = self.execute_read(stmt, tx);
+            if r.is_err() {
+                self.mark_failed(tx);
+            }
+            return r;
+        }
+        let implicit = !self.txns.contains_key(&tx);
+        if implicit {
+            self.txns.insert(tx, Txn::default());
+        }
+        let r = self.execute_write(stmt, tx);
+        if implicit {
+            match &r {
+                Ok(_) => {
+                    self.commit(tx)?;
+                }
+                Err(_) => {
+                    self.rollback(tx);
+                }
+            }
+        } else if let Err(e) = &r {
+            if e.wait_for.is_none() {
+                self.mark_failed(tx);
+            }
+        }
+        r
+    }
+
+    fn execute_write(&mut self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
+        match stmt {
+            Statement::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+            } => {
+                if self.tables.contains_key(name) {
+                    if *if_not_exists {
+                        return Ok(QueryResult::command("CREATE TABLE"));
+                    }
+                    return Err(DbError::new(
+                        "42P07",
+                        format!("tabel \"{}\" sudah ada", name),
+                    ));
+                }
+                let mut seen = HashSet::new();
+                for c in columns {
+                    if !seen.insert(&c.name) {
+                        return Err(DbError::new(
+                            "42701",
+                            format!("kolom \"{}\" ditulis dua kali", c.name),
+                        ));
+                    }
+                }
+                let cols = columns
+                    .iter()
+                    .map(|c| Column {
+                        name: c.name.clone(),
+                        dtype: c.dtype,
+                        not_null: c.not_null || c.primary_key,
+                        primary_key: c.primary_key,
+                        auto_increment: c.auto_increment,
+                    })
+                    .collect();
+                let id = self.next_table_id;
+                self.next_table_id += 1;
+                self.tables
+                    .insert(name.clone(), Table::new(id, name.clone(), cols));
+                self.log_ddl(tx, stmt, Undo::CreateTable(id, name.clone()));
+                Ok(QueryResult::command("CREATE TABLE"))
+            }
+            Statement::DropTable { name, if_exists } => {
+                match self.tables.get(name) {
+                    None if *if_exists => return Ok(QueryResult::command("DROP TABLE")),
+                    None => return Err(no_table(name)),
+                    Some(t) => {
+                        if let Some(o) = t.other_owner(tx) {
+                            return Err(DbError::wait(o));
+                        }
+                    }
+                }
+                let t = self.tables.remove(name).unwrap();
+                self.log_ddl(tx, stmt, Undo::DropTable(t));
+                Ok(QueryResult::command("DROP TABLE"))
+            }
+            Statement::CreateIndex {
+                name,
+                table,
+                column,
+                if_not_exists,
+            } => {
+                if self
+                    .tables
+                    .values()
+                    .any(|t| t.indexes.iter().any(|i| i.name == *name))
+                {
+                    if *if_not_exists {
+                        return Ok(QueryResult::command("CREATE INDEX"));
+                    }
+                    return Err(DbError::new(
+                        "42P07",
+                        format!("index \"{}\" sudah ada", name),
+                    ));
+                }
+                let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
+                if let Some(o) = t.other_owner(tx) {
+                    return Err(DbError::wait(o));
+                }
+                let col = t.col_index(column).ok_or_else(|| {
+                    DbError::new("42703", format!("kolom \"{}\" tidak ada", column))
+                })?;
+                let mut set = BTreeSet::new();
+                for (s, r) in t.rows.iter().enumerate() {
+                    if let Some(r) = r {
+                        set.insert((r[col].key(), s));
+                    }
+                }
+                for (s, (_, before)) in &t.dirty {
+                    if let Some(b) = before {
+                        set.insert((b[col].key(), *s));
+                    }
+                }
+                t.indexes.push(Index {
+                    name: name.clone(),
+                    col,
+                    set,
+                });
+                self.log_ddl(
+                    tx,
+                    stmt,
+                    Undo::CreateIndex {
+                        table: table.clone(),
+                        name: name.clone(),
+                    },
+                );
+                Ok(QueryResult::command("CREATE INDEX"))
+            }
+            Statement::DropIndex { name, if_exists } => {
+                let found = self
+                    .tables
+                    .values()
+                    .find(|t| t.indexes.iter().any(|i| i.name == *name))
+                    .map(|t| t.name.clone());
+                let Some(tname) = found else {
+                    if *if_exists {
+                        return Ok(QueryResult::command("DROP INDEX"));
+                    }
+                    return Err(DbError::new(
+                        "42704",
+                        format!("index \"{}\" tidak ada", name),
+                    ));
+                };
+                let t = self.tables.get_mut(&tname).unwrap();
+                if let Some(o) = t.other_owner(tx) {
+                    return Err(DbError::wait(o));
+                }
+                let pos = t.indexes.iter().position(|i| i.name == *name).unwrap();
+                let index = t.indexes.remove(pos);
+                self.log_ddl(
+                    tx,
+                    stmt,
+                    Undo::DropIndex {
+                        table: tname,
+                        index,
+                    },
+                );
+                Ok(QueryResult::command("DROP INDEX"))
+            }
+            Statement::Insert {
+                table,
+                columns,
+                rows,
+                returning,
+            } => self.exec_insert(tx, table, columns, rows, returning),
+            Statement::Update {
+                table,
+                assignments,
+                filter,
+            } => {
+                let n = self.exec_update(tx, table, assignments, filter.as_ref())?;
+                Ok(QueryResult::command(format!("UPDATE {}", n)))
+            }
+            Statement::Delete { table, filter } => {
+                let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
+                let filter = filter.as_ref().map(|f| bind(f, &t.columns)).transpose()?;
+                let mut slots = Vec::new();
+                t.for_each_match(tx, filter.as_ref(), |s, _| {
+                    if let Some(o) = t.conflict(s, tx) {
+                        return Err(DbError::wait(o));
+                    }
+                    slots.push(s);
+                    Ok(true)
+                })?;
+                let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
+                for &s in &slots {
+                    if t.tx_delete(tx, s) {
+                        txn.touched.push((t.id, s));
+                    }
+                }
+                Ok(QueryResult::command(format!("DELETE {}", slots.len())))
+            }
+            other => Err(DbError::new(
+                "0A000",
+                format!("statement tidak didukung: {:?}", other),
+            )),
+        }
+    }
+
+    /// Jalankan statement yang hanya membaca (cukup read-lock, bisa paralel).
+    pub fn execute_read(&self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
+        match stmt {
+            Statement::Select(s) => self.run_select(s, tx),
+            Statement::Set => Ok(QueryResult::command("SET")),
+            Statement::Deallocate(_) => Ok(QueryResult::command("DEALLOCATE")),
+            Statement::ShowTables => {
+                let mut names: Vec<&String> = self.tables.keys().collect();
+                names.sort();
+                let rows: Vec<Vec<Value>> = names
+                    .into_iter()
+                    .map(|n| vec![Value::Text(n.clone())])
+                    .collect();
+                Ok(QueryResult {
+                    columns: Some(vec![("table_name".into(), DataType::Text)]),
+                    tag: format!("SELECT {}", rows.len()),
+                    rows,
+                })
+            }
+            _ => Err(DbError::new("25006", "statement ini butuh akses tulis")),
+        }
+    }
+
+    // ------------------------------ describe ------------------------------
+
+    /// Kolom hasil sebuah statement tanpa menjalankannya (untuk Describe di protokol).
+    pub fn describe(&self, stmt: &Statement) -> Result<Option<Vec<(String, DataType)>>, DbError> {
+        let stmt = stmt
+            .bind_params(&vec![Value::Null; stmt.max_param()])
+            .map_err(syntax)?;
+        match &stmt {
+            Statement::Select(s) => {
+                let p = self.plan_select(s)?;
+                Ok(Some(
+                    p.outputs
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .zip(p.types)
+                        .collect(),
+                ))
+            }
+            Statement::Insert {
+                table, returning, ..
+            } if !returning.is_empty() => {
+                let t = self.table(table)?;
+                let outs = expand_items(returning, &t.columns)?;
+                Ok(Some(
+                    outs.iter()
+                        .map(|(n, e)| (n.clone(), expr_type(e, &t.columns)))
+                        .collect(),
+                ))
+            }
+            Statement::ShowTables => Ok(Some(vec![("table_name".into(), DataType::Text)])),
+            _ => Ok(None),
+        }
+    }
+
+    /// Tebak tipe tiap parameter $n dari konteksnya (mis. `id = $1` -> tipe kolom id).
+    pub fn infer_param_types(&self, stmt: &Statement, n: usize) -> Vec<DataType> {
+        let mut types: Vec<Option<DataType>> = vec![None; n];
+        let table_name = match stmt {
+            Statement::Select(s) => s.from.as_deref(),
+            Statement::Insert { table, .. }
+            | Statement::Update { table, .. }
+            | Statement::Delete { table, .. } => Some(table.as_str()),
+            _ => None,
+        };
+        let cols: &[Column] = table_name
+            .and_then(|t| self.tables.get(t))
+            .map(|t| &t.columns[..])
+            .unwrap_or(NO_COLUMNS);
+        let col_type = |name: &str| cols.iter().find(|c| c.name == name).map(|c| c.dtype);
+        let mut found: Vec<(usize, DataType)> = Vec::new();
+
+        match stmt {
+            Statement::Insert { columns, rows, .. } => {
+                let targets: Vec<Option<DataType>> = match columns {
+                    Some(cs) => cs.iter().map(|c| col_type(c)).collect(),
+                    None => cols.iter().map(|c| Some(c.dtype)).collect(),
+                };
+                for r in rows {
+                    for (i, e) in r.iter().enumerate() {
+                        if let (Expr::Param(k), Some(Some(t))) = (e, targets.get(i)) {
+                            found.push((*k, *t));
+                        }
+                    }
+                }
+            }
+            Statement::Update { assignments, .. } => {
+                for (c, e) in assignments {
+                    if let (Expr::Param(k), Some(t)) = (e, col_type(c)) {
+                        found.push((*k, t));
+                    }
+                }
+            }
+            Statement::Select(s) => {
+                for e in s.limit.iter().chain(s.offset.iter()) {
+                    if let Expr::Param(k) = e {
+                        found.push((*k, DataType::Int));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = stmt.clone();
+        c.for_each_expr_mut(&mut |e| match e {
+            Expr::Binary(l, op, r) if *op != BinOp::And && *op != BinOp::Or => match (&**l, &**r) {
+                (Expr::Column(c), Expr::Param(k)) | (Expr::Param(k), Expr::Column(c)) => {
+                    if let Some(t) = col_type(c) {
+                        found.push((
+                            *k,
+                            if *op == BinOp::Concat {
+                                DataType::Text
+                            } else {
+                                t
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            Expr::InList(x, list, _) => {
+                if let Expr::Column(c) = &**x {
+                    if let Some(t) = col_type(c) {
+                        for item in list {
+                            if let Expr::Param(k) = item {
+                                found.push((*k, t));
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Like(_, r, _) => {
+                if let Expr::Param(k) = &**r {
+                    found.push((*k, DataType::Text));
+                }
+            }
+            Expr::Cast(x, t) => {
+                if let Expr::Param(k) = &**x {
+                    found.push((*k, *t));
+                }
+            }
+            _ => {}
+        });
+        for (k, t) in found {
+            if k >= 1 && k <= n && types[k - 1].is_none() {
+                types[k - 1] = Some(t);
+            }
+        }
+        types
+            .into_iter()
+            .map(|t| t.unwrap_or(DataType::Text))
+            .collect()
+    }
+
+    // ------------------------------- INSERT -------------------------------
+
+    fn exec_insert(
+        &mut self,
+        tx: TxId,
+        table: &str,
+        columns: &Option<Vec<String>>,
+        rows: &[Vec<Expr>],
+        returning: &[SelectItem],
+    ) -> Result<QueryResult, DbError> {
+        let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
+        let ncols = t.columns.len();
+        let targets: Vec<usize> = match columns {
+            Some(cs) => {
+                let mut v = Vec::new();
+                for c in cs {
+                    let i = t.col_index(c).ok_or_else(|| {
+                        DbError::new("42703", format!("kolom \"{}\" tidak ada", c))
+                    })?;
+                    if v.contains(&i) {
+                        return Err(DbError::new(
+                            "42701",
+                            format!("kolom \"{}\" ditulis dua kali", c),
+                        ));
+                    }
+                    v.push(i);
+                }
+                v
+            }
+            None => (0..ncols).collect(),
+        };
+        let mut serial = t.next_serial;
+        let mut batch_keys: HashSet<Key> = HashSet::new();
+        let mut new_rows = Vec::with_capacity(rows.len());
+        for r in rows {
+            if r.len() > targets.len() || (columns.is_some() && r.len() != targets.len()) {
+                return Err(DbError::new(
+                    "42601",
+                    "jumlah nilai tidak sama dengan jumlah kolom",
+                ));
+            }
+            let mut row = vec![Value::Null; ncols];
+            for (e, &ci) in r.iter().zip(&targets) {
+                let v = match e {
+                    Expr::Literal(v) => v.clone(),
+                    e => eval(&bind(e, NO_COLUMNS)?, &[])?,
+                };
+                row[ci] = coerce(v, t.columns[ci].dtype)
+                    .map_err(|m| data_err(format!("{} (kolom \"{}\")", m, t.columns[ci].name)))?;
+            }
+            for (ci, c) in t.columns.iter().enumerate() {
+                if c.auto_increment {
+                    match row[ci] {
+                        Value::Null => {
+                            row[ci] = Value::Int(serial);
+                            serial += 1;
+                        }
+                        Value::Int(v) => serial = serial.max(v.saturating_add(1)),
+                        _ => {}
+                    }
+                }
+                if c.not_null && row[ci].is_null() {
+                    return Err(DbError::new(
+                        "23502",
+                        format!("kolom \"{}\" tidak boleh NULL", c.name),
+                    ));
+                }
+            }
+            if let Some(pk) = t.pk {
+                let k = row[pk].key();
+                if let Some(&s) = t.pk_index.get(&k) {
+                    if let Some(o) = t.conflict(s, tx) {
+                        return Err(DbError::wait(o));
+                    }
+                    if matches!(&t.rows[s], Some(r) if r[pk].key() == k) {
+                        return Err(DbError::new(
+                            "23505",
+                            format!("duplikat primary key: {} = {}", t.columns[pk].name, row[pk]),
+                        ));
+                    }
+                }
+                if !batch_keys.insert(k) {
+                    return Err(DbError::new(
+                        "23505",
+                        format!("duplikat primary key: {} = {}", t.columns[pk].name, row[pk]),
+                    ));
+                }
+            }
+            new_rows.push(row);
+        }
+        // seperti sequence PostgreSQL: nilai SERIAL tidak dikembalikan saat ROLLBACK
+        t.next_serial = serial;
+
+        let mut result = QueryResult::command(format!("INSERT 0 {}", new_rows.len()));
+        if !returning.is_empty() {
+            let outs = expand_items(returning, &t.columns)?;
+            let mut out_rows = Vec::with_capacity(new_rows.len());
+            for r in &new_rows {
+                out_rows.push(
+                    outs.iter()
+                        .map(|(_, e)| eval(e, r))
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            result.columns = Some(
+                outs.iter()
+                    .map(|(n, e)| (n.clone(), expr_type(e, &t.columns)))
+                    .collect(),
+            );
+            result.rows = out_rows;
+        }
+        let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
+        txn.touched.reserve(new_rows.len());
+        for r in new_rows {
+            let slot = t.tx_insert(tx, r);
+            txn.touched.push((t.id, slot));
+        }
+        Ok(result)
+    }
+
+    // ------------------------------- UPDATE -------------------------------
+
+    fn exec_update(
+        &mut self,
+        tx: TxId,
+        table: &str,
+        assignments: &[(String, Expr)],
+        filter: Option<&Expr>,
+    ) -> Result<usize, DbError> {
+        let t = self.tables.get_mut(table).ok_or_else(|| no_table(table))?;
+        let mut assigns = Vec::new();
+        for (c, e) in assignments {
+            let ci = t
+                .col_index(c)
+                .ok_or_else(|| DbError::new("42703", format!("kolom \"{}\" tidak ada", c)))?;
+            assigns.push((ci, bind(e, &t.columns)?));
+        }
+        let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
+        let mut changes: Vec<(usize, Vec<Value>)> = Vec::new();
+        {
+            let tr: &Table = t;
+            let cols = &tr.columns;
+            tr.for_each_match(tx, filter.as_ref(), |slot, row| {
+                if let Some(o) = tr.conflict(slot, tx) {
+                    return Err(DbError::wait(o));
+                }
+                let mut new = row.to_vec();
+                for (ci, e) in &assigns {
+                    let v = eval(e, row)?;
+                    let v = coerce(v, cols[*ci].dtype)
+                        .map_err(|m| data_err(format!("{} (kolom \"{}\")", m, cols[*ci].name)))?;
+                    if cols[*ci].not_null && v.is_null() {
+                        return Err(DbError::new(
+                            "23502",
+                            format!("kolom \"{}\" tidak boleh NULL", cols[*ci].name),
+                        ));
+                    }
+                    new[*ci] = v;
+                }
+                changes.push((slot, new));
+                Ok(true)
+            })?;
+        }
+        if let Some(pk) = t.pk {
+            if assigns.iter().any(|(ci, _)| *ci == pk) {
+                let updated: HashSet<usize> = changes.iter().map(|(s, _)| *s).collect();
+                let mut seen = HashSet::new();
+                for (_, new) in &changes {
+                    let k = new[pk].key();
+                    if let Some(&s) = t.pk_index.get(&k) {
+                        if !updated.contains(&s) {
+                            if let Some(o) = t.conflict(s, tx) {
+                                return Err(DbError::wait(o));
+                            }
+                            if matches!(&t.rows[s], Some(r) if r[pk].key() == k) {
+                                return Err(DbError::new(
+                                    "23505",
+                                    format!("duplikat primary key: {}", new[pk]),
+                                ));
+                            }
+                        }
+                    }
+                    if !seen.insert(k) {
+                        return Err(DbError::new(
+                            "23505",
+                            format!("duplikat primary key: {}", new[pk]),
+                        ));
+                    }
+                }
+            }
+        }
+        let n = changes.len();
+        let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
+        for (slot, new) in changes {
+            if t.tx_update(tx, slot, new) {
+                txn.touched.push((t.id, slot));
+            }
+        }
+        Ok(n)
+    }
+
+    // ------------------------------- SELECT -------------------------------
+
+    fn plan_select<'a>(&'a self, s: &Select) -> Result<SelectPlan<'a>, DbError> {
+        let table = match &s.from {
+            Some(n) => Some(self.table(n)?),
+            None => None,
+        };
+        let cols = table.map(|t| &t.columns[..]).unwrap_or(NO_COLUMNS);
+        let outputs = expand_items(&s.items, cols)?;
+        let types = outputs.iter().map(|(_, e)| expr_type(e, cols)).collect();
+        let filter = s.filter.as_ref().map(|f| bind(f, cols)).transpose()?;
+        if let Some(f) = &filter {
+            if contains_aggregate(f) {
+                return Err(DbError::new(
+                    "42803",
+                    "fungsi agregat tidak boleh dipakai di WHERE",
+                ));
+            }
+        }
+        let having = s.having.as_ref().map(|h| bind(h, cols)).transpose()?;
+        let aggregate = !s.group_by.is_empty()
+            || having.is_some()
+            || outputs.iter().any(|(_, e)| contains_aggregate(e));
+        Ok(SelectPlan {
+            table,
+            outputs,
+            types,
+            filter,
+            having,
+            aggregate,
+        })
+    }
+
+    fn run_select<'s>(&'s self, s: &Select, tx: TxId) -> Result<QueryResult, DbError> {
+        let plan = self.plan_select(s)?;
+        let cols = plan.table.map(|t| &t.columns[..]).unwrap_or(NO_COLUMNS);
+        let limit = const_usize(s.limit.as_ref(), "LIMIT")?;
+        let offset = const_usize(s.offset.as_ref(), "OFFSET")?.unwrap_or(0);
+
+        // kunci ORDER BY: posisi output, alias output, atau ekspresi atas kolom tabel
+        enum SortKey {
+            Out(usize),
+            Src(Expr),
+        }
+        let mut order = Vec::new();
+        for o in &s.order_by {
+            let key = match &o.expr {
+                Expr::Literal(Value::Int(n)) => {
+                    let n = *n as usize;
+                    if n == 0 || n > plan.outputs.len() {
+                        return Err(DbError::new(
+                            "42P10",
+                            format!("posisi ORDER BY {} di luar jangkauan", n),
+                        ));
+                    }
+                    SortKey::Out(n - 1)
+                }
+                Expr::Column(name) if plan.outputs.iter().any(|(n, _)| n == name) => {
+                    SortKey::Out(plan.outputs.iter().position(|(n, _)| n == name).unwrap())
+                }
+                e => {
+                    let b = bind(e, cols)?;
+                    match plan.outputs.iter().position(|(_, oe)| *oe == b) {
+                        Some(i) => SortKey::Out(i),
+                        None if plan.aggregate => {
+                            return Err(DbError::new(
+                                "42803",
+                                "ORDER BY pada query agregat harus memakai kolom output",
+                            ))
+                        }
+                        None => SortKey::Src(b),
+                    }
+                }
+            };
+            order.push((key, o.desc));
+        }
+
+        let project = |row: &[Value]| -> Result<Vec<Value>, DbError> {
+            plan.outputs.iter().map(|(_, e)| eval(e, row)).collect()
+        };
+
+        let mut rows: Vec<Vec<Value>>;
+        if plan.aggregate {
+            rows = self.aggregate(s, &plan, cols, tx)?;
+            if !order.is_empty() {
+                rows.sort_by(|a, b| {
+                    for (k, desc) in &order {
+                        if let SortKey::Out(i) = k {
+                            let c = order_cmp(&a[*i], &b[*i]);
+                            if c != Ordering::Equal {
+                                return if *desc { c.reverse() } else { c };
+                            }
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+        } else if order.is_empty() {
+            let need = limit.map(|l| l.saturating_add(offset));
+            rows = Vec::new();
+            if need == Some(0) {
+                // LIMIT 0
+            } else if let Some(t) = plan.table {
+                t.for_each_match(tx, plan.filter.as_ref(), |_, row| {
+                    rows.push(project(row)?);
+                    Ok(need.map_or(true, |n| rows.len() < n))
+                })?;
+            } else {
+                let ok = match &plan.filter {
+                    Some(f) => eval(f, &[])?.truthy() == Some(true),
+                    None => true,
+                };
+                if ok {
+                    rows.push(project(&[])?);
+                }
+            }
+        } else {
+            let key_exprs: Vec<&Expr> = order
+                .iter()
+                .map(|(k, _)| match k {
+                    SortKey::Out(i) => &plan.outputs[*i].1,
+                    SortKey::Src(e) => e,
+                })
+                .collect();
+            let descs: Vec<bool> = order.iter().map(|(_, d)| *d).collect();
+            let cmp_keys = |a: &[Value], b: &[Value]| -> Ordering {
+                for i in 0..descs.len() {
+                    let c = order_cmp(&a[i], &b[i]);
+                    if c != Ordering::Equal {
+                        return if descs[i] { c.reverse() } else { c };
+                    }
+                }
+                Ordering::Equal
+            };
+            let need = limit.map(|l| l.saturating_add(offset));
+            // Top-N: simpan hanya N kunci terbaik (kunci, slot); proyeksi kolom dilakukan di akhir
+            let topn = |keyed: &mut Vec<(Vec<Value>, usize)>,
+                        slot: usize,
+                        row: &[Value],
+                        n: usize|
+             -> Result<(), DbError> {
+                if keyed.len() == n {
+                    // tolak cepat baris yang tidak masuk N teratas
+                    let k0 = eval_cow(key_exprs[0], row)?;
+                    let mut c = order_cmp(&k0, &keyed[n - 1].0[0]);
+                    if descs[0] {
+                        c = c.reverse();
+                    }
+                    if c == Ordering::Greater || (c == Ordering::Equal && key_exprs.len() == 1) {
+                        return Ok(());
+                    }
+                }
+                let mut keys = Vec::with_capacity(key_exprs.len());
+                for e in &key_exprs {
+                    keys.push(eval(e, row)?);
+                }
+                let pos = keyed.partition_point(|(k, _)| cmp_keys(k, &keys) != Ordering::Greater);
+                if pos < n {
+                    keyed.insert(pos, (keys, slot));
+                    keyed.truncate(n);
+                }
+                Ok(())
+            };
+            let mut keyed: Vec<(Vec<Value>, usize)> = Vec::new();
+            match (plan.table, need) {
+                (_, Some(0)) => {}
+                (Some(t), Some(n)) if n <= 10_000 => {
+                    let parts =
+                        t.par_scan(tx, plan.filter.as_ref(), Vec::new, |p, slot, row| {
+                            topn(p, slot, row, n)
+                        })?;
+                    for p in parts {
+                        keyed.extend(p);
+                    }
+                    keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0).then(a.1.cmp(&b.1)));
+                    keyed.truncate(n);
+                }
+                (Some(t), _) => {
+                    t.for_each_match(tx, plan.filter.as_ref(), |slot, r| {
+                        let mut keys = Vec::with_capacity(key_exprs.len());
+                        for e in &key_exprs {
+                            keys.push(eval(e, r)?);
+                        }
+                        keyed.push((keys, slot));
+                        Ok(true)
+                    })?;
+                    keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0));
+                }
+                (None, _) => {
+                    let mut keys = Vec::new();
+                    for e in &key_exprs {
+                        keys.push(eval(e, &[])?);
+                    }
+                    keyed.push((keys, usize::MAX));
+                }
+            }
+            rows = Vec::new();
+            let empty: [Value; 0] = [];
+            for (_, slot) in keyed.iter().skip(offset).take(limit.unwrap_or(usize::MAX)) {
+                let row: &[Value] = match plan.table {
+                    Some(t) if *slot != usize::MAX => t.visible(*slot, tx).unwrap_or(&empty),
+                    _ => &empty,
+                };
+                rows.push(project(row)?);
+            }
+        }
+
+        let sliced = !plan.aggregate && !order.is_empty();
+        if !sliced {
+            let start = offset.min(rows.len());
+            rows.drain(..start);
+            if let Some(l) = limit {
+                rows.truncate(l);
+            }
+        }
+        Ok(QueryResult {
+            columns: Some(
+                plan.outputs
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .zip(plan.types.iter().copied())
+                    .collect(),
+            ),
+            tag: format!("SELECT {}", rows.len()),
+            rows,
+        })
+    }
+
+    fn aggregate(
+        &self,
+        s: &Select,
+        plan: &SelectPlan,
+        cols: &[Column],
+        tx: TxId,
+    ) -> Result<Vec<Vec<Value>>, DbError> {
+        // Pisahkan fungsi agregat dari ekspresi output, mis. sum(debit) - sum(kredit):
+        // tiap agregat dihitung sekali, hasilnya dibaca lewat kolom virtual #(ncols + j).
+        let ncols = cols.len();
+        let mut specs: Vec<OutSpec> = Vec::new();
+        let mut outs: Vec<Expr> = Vec::with_capacity(plan.outputs.len());
+        for (_, e) in &plan.outputs {
+            outs.push(extract_aggregates(e, ncols, &mut specs)?);
+        }
+        let having = match &plan.having {
+            Some(h) => Some(extract_aggregates(h, ncols, &mut specs)?),
+            None => None,
+        };
+        let group_exprs: Vec<Expr> = s
+            .group_by
+            .iter()
+            .map(|g| {
+                // GROUP BY boleh memakai alias atau posisi output
+                match g {
+                    Expr::Literal(Value::Int(n))
+                        if *n >= 1 && (*n as usize) <= plan.outputs.len() =>
+                    {
+                        Ok(plan.outputs[*n as usize - 1].1.clone())
+                    }
+                    Expr::Column(name) if cols.iter().all(|c| c.name != *name) => plan
+                        .outputs
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, e)| e.clone())
+                        .ok_or_else(|| {
+                            DbError::new("42703", format!("kolom \"{}\" tidak ada", name))
+                        }),
+                    g => bind(g, cols),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+
+        // Jalur kilat: SELECT count(*) FROM t  -> O(1), tidak perlu scan.
+        if let (Some(t), true, None) = (plan.table, group_exprs.is_empty(), &plan.filter) {
+            if !t.dirty.is_empty() {
+                // ada transaksi berjalan: hitung manual agar sesuai visibilitas
+            } else if having.is_none()
+                && specs
+                    .iter()
+                    .all(|sp| matches!(sp, OutSpec::Agg(AggKind::CountStar, _)))
+                && outs
+                    .iter()
+                    .all(|e| matches!(e, Expr::ColumnIdx(i) if *i >= ncols))
+            {
+                return Ok(vec![vec![Value::Int(t.live as i64); outs.len()]]);
+            }
+        }
+
+        let ctx = AggCtx {
+            specs: &specs,
+            group_exprs: &group_exprs,
+        };
+        let mut total = Partial::new(&ctx);
+        match plan.table {
+            Some(t) => {
+                // Scan paralel: data dibagi per core, tiap thread agregasi sendiri lalu digabung.
+                let parts = t.par_scan(
+                    tx,
+                    plan.filter.as_ref(),
+                    || Partial::new(&ctx),
+                    |p, _, r| p.feed(&ctx, r),
+                )?;
+                for p in parts {
+                    total.merge(&ctx, p);
+                }
+            }
+            None => {
+                let ok = match &plan.filter {
+                    Some(f) => eval(f, &[])?.truthy() == Some(true),
+                    None => true,
+                };
+                if ok {
+                    total.feed(&ctx, &[])?;
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(total.groups.len());
+        let mut base: Vec<Value> = Vec::with_capacity(ncols + specs.len());
+        for (first, accs) in &total.groups {
+            base.clear();
+            base.extend_from_slice(first);
+            base.resize(ncols, Value::Null);
+            for (i, spec) in specs.iter().enumerate() {
+                base.push(match spec {
+                    OutSpec::Agg(kind, _) => accs[i].finish(*kind),
+                    OutSpec::Plain(_) => Value::Null,
+                });
+            }
+            if let Some(h) = &having {
+                if eval_cow(h, &base)?.truthy() != Some(true) {
+                    continue;
+                }
+            }
+            let mut row = Vec::with_capacity(outs.len());
+            for e in &outs {
+                row.push(eval(e, &base)?);
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------ CHECKPOINT ------------------------------
+
+    /// Padatkan WAL: tulis ulang sebagai snapshot (DDL + baris beserta rowid-nya).
+    fn checkpoint(&mut self) -> Result<(), DbError> {
+        let Some(wal) = self.wal.clone() else {
+            return Ok(());
+        };
+        let mut records = Vec::new();
+        let mut names: Vec<&String> = self.tables.keys().collect();
+        names.sort();
+        for name in names {
+            let t = &self.tables[name];
+            let mut enc = TxnEncoder::default();
+            let create = Statement::CreateTable {
+                name: t.name.clone(),
+                columns: t
+                    .columns
+                    .iter()
+                    .map(|c| ColumnDef {
+                        name: c.name.clone(),
+                        dtype: c.dtype,
+                        not_null: c.not_null,
+                        primary_key: c.primary_key,
+                        auto_increment: c.auto_increment,
+                    })
+                    .collect(),
+                if_not_exists: false,
+            };
+            enc.sql(&create.to_string());
+            for idx in &t.indexes {
+                let ci = Statement::CreateIndex {
+                    name: idx.name.clone(),
+                    table: t.name.clone(),
+                    column: t.columns[idx.col].name.clone(),
+                    if_not_exists: false,
+                };
+                enc.sql(&ci.to_string());
+            }
+            records.push(enc.finish());
+            let mut enc = TxnEncoder::default();
+            for (slot, row) in t.rows.iter().enumerate() {
+                if let Some(row) = row {
+                    enc.insert(&t.name, t.rowids[slot], row);
+                    if enc.entries >= 2000 {
+                        records.push(std::mem::take(&mut enc).finish());
+                    }
+                }
+            }
+            if enc.entries > 0 {
+                records.push(enc.finish());
+            }
+        }
+        wal.rewrite(&records)
+            .map_err(|e| DbError::new("58030", format!("checkpoint gagal: {}", e)))
+    }
+}
+
+fn rowid_map(t: &Table) -> HashMap<u64, usize> {
+    t.rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_some())
+        .map(|(s, _)| (t.rowids[s], s))
+        .collect()
+}
+
+fn expand_items(items: &[SelectItem], cols: &[Column]) -> Result<Vec<(String, Expr)>, DbError> {
+    let mut outs = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard => {
+                if cols.is_empty() {
+                    return Err(DbError::new("42601", "SELECT * butuh FROM"));
+                }
+                for (i, c) in cols.iter().enumerate() {
+                    outs.push((c.name.clone(), Expr::ColumnIdx(i)));
+                }
+            }
+            SelectItem::Expr(e, alias) => {
+                let name = alias.clone().unwrap_or_else(|| default_name(e));
+                outs.push((name, bind(e, cols)?));
+            }
+        }
+    }
+    Ok(outs)
+}
+
+fn const_usize(e: Option<&Expr>, what: &str) -> Result<Option<usize>, DbError> {
+    match e {
+        None => Ok(None),
+        Some(e) => match eval(&bind(e, NO_COLUMNS)?, &[])? {
+            Value::Null => Ok(None),
+            v => match coerce(v, DataType::Int) {
+                Ok(Value::Int(i)) if i >= 0 => Ok(Some(i as usize)),
+                _ => Err(DbError::new(
+                    "2201W",
+                    format!("{} harus bilangan bulat >= 0", what),
+                )),
+            },
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+        db.run_sql(sql).unwrap().pop().unwrap().rows
+    }
+
+    #[test]
+    fn crud() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, age INT)")
+            .unwrap();
+        db.run_sql(
+            "INSERT INTO users (name, age) VALUES ('andi', 20), ('budi', 30), ('cici', NULL)",
+        )
+        .unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT name FROM users WHERE id = 2"),
+            vec![vec![Value::Text("budi".into())]]
+        );
+        assert_eq!(
+            q(&mut db, "SELECT count(*), sum(age), avg(age) FROM users"),
+            vec![vec![Value::Int(3), Value::Int(50), Value::Float(25.0)]]
+        );
+        db.run_sql("UPDATE users SET age = age + 1 WHERE name LIKE 'a%'")
+            .unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT age FROM users WHERE id = 1"),
+            vec![vec![Value::Int(21)]]
+        );
+        db.run_sql("DELETE FROM users WHERE age IS NULL").unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT count(*) FROM users"),
+            vec![vec![Value::Int(2)]]
+        );
+        assert!(db
+            .run_sql("INSERT INTO users (id, name) VALUES (1, 'x')")
+            .is_err());
+        let r = db
+            .run_sql("INSERT INTO users (name) VALUES ('dedi') RETURNING id")
+            .unwrap();
+        assert_eq!(r[0].rows, vec![vec![Value::Int(4)]]);
+    }
+
+    #[test]
+    fn order_group_index() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE t (id INT PRIMARY KEY, k TEXT, v INT)")
+            .unwrap();
+        for i in 0..100 {
+            db.run_sql(&format!(
+                "INSERT INTO t VALUES ({}, '{}', {})",
+                i,
+                ["a", "b", "c"][i % 3],
+                i
+            ))
+            .unwrap();
+        }
+        db.run_sql("CREATE INDEX t_v ON t (v)").unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT id FROM t WHERE v >= 97 ORDER BY id DESC"),
+            vec![
+                vec![Value::Int(99)],
+                vec![Value::Int(98)],
+                vec![Value::Int(97)]
+            ]
+        );
+        let r = q(
+            &mut db,
+            "SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY k",
+        );
+        assert_eq!(r[0], vec![Value::Text("a".into()), Value::Int(34)]);
+        assert_eq!(
+            q(&mut db, "SELECT id FROM t ORDER BY v DESC LIMIT 2 OFFSET 1"),
+            vec![vec![Value::Int(98)], vec![Value::Int(97)]]
+        );
+        assert_eq!(
+            q(&mut db, "SELECT count(*) FROM t WHERE id IN (1, 2, 500)"),
+            vec![vec![Value::Int(2)]]
+        );
+    }
+
+    #[test]
+    fn transactions() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE akun (id INT PRIMARY KEY, saldo INT)")
+            .unwrap();
+        db.run_sql("INSERT INTO akun VALUES (1, 100), (2, 50)")
+            .unwrap();
+        db.run_sql("BEGIN; UPDATE akun SET saldo = saldo - 30 WHERE id = 1; UPDATE akun SET saldo = saldo + 30 WHERE id = 2; DELETE FROM akun WHERE id = 2; INSERT INTO akun VALUES (3, 1); ROLLBACK").unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT id, saldo FROM akun ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(100)],
+                vec![Value::Int(2), Value::Int(50)]
+            ]
+        );
+        db.run_sql("BEGIN; UPDATE akun SET saldo = saldo - 30 WHERE id = 1; UPDATE akun SET saldo = saldo + 30 WHERE id = 2; COMMIT").unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT sum(saldo) FROM akun WHERE id = 2"),
+            vec![vec![Value::Int(80)]]
+        );
+        // error di tengah transaksi -> seluruh transaksi gagal
+        db.execute(&Statement::Begin, 0).unwrap();
+        db.run_sql("UPDATE akun SET saldo = 0 WHERE id = 1")
+            .unwrap();
+        assert!(db.run_sql("INSERT INTO akun VALUES (2, 0)").is_err());
+        assert!(db.run_sql("SELECT 1").is_err());
+        assert_eq!(db.run_sql("COMMIT").unwrap()[0].tag, "ROLLBACK");
+        assert_eq!(
+            q(&mut db, "SELECT saldo FROM akun WHERE id = 1"),
+            vec![vec![Value::Int(70)]]
+        );
+    }
+
+    #[test]
+    fn isolation_between_transactions() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE a (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        db.run_sql("CREATE INDEX a_v ON a (v)").unwrap();
+        db.run_sql("INSERT INTO a VALUES (1, 10), (2, 20)").unwrap();
+        let sel = |db: &Database, tx: TxId, sql: &str| {
+            let s = parse_sql(sql).unwrap().remove(0);
+            db.execute_read(&s, tx).unwrap().rows
+        };
+        let ex = |db: &mut Database, tx: TxId, sql: &str| {
+            let s = parse_sql(sql).unwrap().remove(0);
+            db.execute(&s, tx)
+        };
+        ex(&mut db, 1, "BEGIN").unwrap();
+        ex(&mut db, 1, "UPDATE a SET v = 99 WHERE id = 1").unwrap();
+        ex(&mut db, 1, "DELETE FROM a WHERE id = 2").unwrap();
+        ex(&mut db, 1, "INSERT INTO a VALUES (3, 30)").unwrap();
+        // transaksi 2 belum melihat perubahan transaksi 1
+        assert_eq!(
+            sel(&db, 2, "SELECT id, v FROM a ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)]
+            ]
+        );
+        assert_eq!(
+            sel(&db, 2, "SELECT id FROM a WHERE v = 10"),
+            vec![vec![Value::Int(1)]]
+        );
+        assert_eq!(
+            sel(&db, 2, "SELECT count(*) FROM a"),
+            vec![vec![Value::Int(2)]]
+        );
+        // transaksi 1 melihat perubahannya sendiri
+        assert_eq!(
+            sel(&db, 1, "SELECT count(*), sum(v) FROM a"),
+            vec![vec![Value::Int(2), Value::Int(129)]]
+        );
+        // menulis baris yang dikunci -> harus menunggu transaksi 1
+        let e = ex(&mut db, 2, "UPDATE a SET v = 0 WHERE id = 1").unwrap_err();
+        assert_eq!(e.wait_for, Some(1));
+        let e = ex(&mut db, 2, "INSERT INTO a VALUES (3, 0)").unwrap_err();
+        assert_eq!(e.wait_for, Some(1));
+        // baris lain bebas ditulis paralel
+        ex(&mut db, 2, "INSERT INTO a VALUES (4, 40)").unwrap();
+        ex(&mut db, 1, "COMMIT").unwrap();
+        assert_eq!(
+            sel(&db, 2, "SELECT id, v FROM a ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(99)],
+                vec![Value::Int(3), Value::Int(30)],
+                vec![Value::Int(4), Value::Int(40)]
+            ]
+        );
+        assert_eq!(
+            sel(&db, 2, "SELECT id FROM a WHERE v = 10"),
+            Vec::<Vec<Value>>::new()
+        );
+    }
+
+    #[test]
+    fn wal_replay() {
+        let dir = std::env::temp_dir().join(format!("ngebul_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut db = Database::open(&dir, false).unwrap();
+            db.run_sql("CREATE TABLE t (id SERIAL PRIMARY KEY, s TEXT)")
+                .unwrap();
+            db.run_sql("INSERT INTO t (s) VALUES ('it''s'), ('baris\nbaru')")
+                .unwrap();
+            db.run_sql("UPDATE t SET s = 'ubah' WHERE id = 2").unwrap();
+            db.run_sql("BEGIN; INSERT INTO t (s) VALUES ('batal'); ROLLBACK")
+                .unwrap();
+        }
+        {
+            let mut db = Database::open(&dir, false).unwrap();
+            assert_eq!(
+                q(&mut db, "SELECT s FROM t ORDER BY id"),
+                vec![
+                    vec![Value::Text("it's".into())],
+                    vec![Value::Text("ubah".into())]
+                ]
+            );
+            db.run_sql("CHECKPOINT").unwrap();
+            db.run_sql("INSERT INTO t (s) VALUES ('tiga')").unwrap();
+        }
+        let mut db = Database::open(&dir, false).unwrap();
+        assert_eq!(
+            q(&mut db, "SELECT max(id), count(*) FROM t"),
+            vec![vec![Value::Int(3), Value::Int(3)]]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

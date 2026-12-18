@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Uji integrasi: build server, jalankan, uji lewat psql + PHP + Node.js,
+# lalu restart server untuk memastikan data tetap ada (WAL).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PORT=${PORT:-55433}
+DATA=$(mktemp -d)
+BIN=target/release/ngebuldb
+cargo build --release
+
+start() { "$BIN" --data "$DATA" --port "$PORT" > "$DATA/server.log" 2>&1 & PID=$!; for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return; sleep 0.1; done; cat "$DATA/server.log"; exit 1; }
+stop() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+trap 'stop; rm -rf "$DATA"' EXIT
+PSQL="psql -h 127.0.0.1 -p $PORT -U app -d app -v ON_ERROR_STOP=1 -Atq"
+
+start
+echo "== psql"
+$PSQL <<'SQL'
+CREATE TABLE akun (id SERIAL PRIMARY KEY, nama TEXT NOT NULL, saldo BIGINT NOT NULL);
+INSERT INTO akun (nama, saldo) VALUES ('kas', 1000), ('bank', 5000), ('piutang', 0);
+BEGIN;
+UPDATE akun SET saldo = saldo - 250 WHERE nama = 'bank';
+UPDATE akun SET saldo = saldo + 250 WHERE nama = 'kas';
+COMMIT;
+BEGIN;
+DELETE FROM akun;
+ROLLBACK;
+SQL
+test "$($PSQL -c "SELECT sum(saldo) || '/' || count(*) FROM akun")" = "6000/3"
+test "$($PSQL -c "SELECT saldo FROM akun WHERE nama = 'kas'")" = "1250"
+
+echo "== PHP (PDO pgsql)"
+sed "s/port=5433/port=$PORT/" clients/php/test.php > "$DATA/test.php"
+php "$DATA/test.php" | tee "$DATA/php.out"
+grep -q "PHP OK" "$DATA/php.out"
+
+echo "== Node.js (pg)"
+(cd clients/node && npm install --silent >/dev/null && sed "s/port: 5433/port: $PORT/" test.js > test_ci.js && node test_ci.js && rm test_ci.js)
+
+echo "== restart: data harus tetap ada"
+stop
+start
+test "$($PSQL -c "SELECT sum(saldo) || '/' || count(*) FROM akun")" = "6000/3"
+test "$($PSQL -c "SELECT count(*) FROM php_akun")" = "3"
+$PSQL -c "CHECKPOINT"
+stop
+start
+test "$($PSQL -c "SELECT nama FROM akun WHERE id = 2")" = "bank"
+echo "SEMUA UJI INTEGRASI LULUS"
