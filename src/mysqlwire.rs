@@ -1118,8 +1118,10 @@ impl MyConn {
     fn show_columns(&self, table: &str, full: bool, like: Option<String>) -> Result<Outcome, DbError> {
         let dbr = self.sess.shared.read();
         let t = dbr.table(table)?;
-        let uniq: Vec<String> = t.index_info().into_iter().filter(|i| i.2).map(|i| i.1).collect();
-        let idx: Vec<String> = t.index_info().into_iter().map(|i| i.1).collect();
+        let pkc = t.primary_columns();
+        let info = t.index_info();
+        let uniq: Vec<String> = info.iter().filter(|i| i.2 && i.1.len() == 1).map(|i| i.1[0].clone()).collect();
+        let idx: Vec<String> = info.iter().map(|i| i.1[0].clone()).collect();
         let mut rows = Vec::new();
         for c in &t.columns {
             if let Some(p) = &like {
@@ -1127,7 +1129,7 @@ impl MyConn {
                     continue;
                 }
             }
-            let key = if c.primary_key {
+            let key = if pkc.contains(&c.name) {
                 "PRI"
             } else if uniq.contains(&c.name) {
                 "UNI"
@@ -1168,12 +1170,12 @@ impl MyConn {
         let t = dbr.table(table)?;
         let n = t.row_count() as i64;
         let mut rows = Vec::new();
-        let mk = |key: &str, col: &str, unique: bool, nullable: bool, kind: &str| {
+        let mk = |key: &str, col: &str, seq: usize, unique: bool, nullable: bool, kind: &str| {
             vec![
                 Value::Text(table.to_string()),
                 Value::Int(if unique { 0 } else { 1 }),
                 Value::Text(key.to_string()),
-                Value::Int(1),
+                Value::Int(seq as i64),
                 Value::Text(col.to_string()),
                 Value::Text("A".into()),
                 Value::Int(n),
@@ -1188,11 +1190,14 @@ impl MyConn {
             ]
         };
         if let Some(pk) = t.columns.iter().find(|c| c.primary_key) {
-            rows.push(mk("PRIMARY", &pk.name, true, false, "HASH"));
+            rows.push(mk("PRIMARY", &pk.name, 1, true, false, "HASH"));
         }
-        for (name, col, unique) in t.index_info() {
-            let nullable = t.columns.iter().find(|c| c.name == col).map_or(true, |c| !c.not_null);
-            rows.push(mk(&name, &col, unique, nullable, "BTREE"));
+        for (name, cols, unique, primary) in t.index_info() {
+            let key = if primary { "PRIMARY".to_string() } else { name };
+            for (i, col) in cols.iter().enumerate() {
+                let nullable = t.columns.iter().find(|c| c.name == *col).map_or(true, |c| !c.not_null);
+                rows.push(mk(&key, col, i + 1, unique, nullable, "BTREE"));
+            }
         }
         let names = [
             "Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality",
@@ -1564,12 +1569,13 @@ fn build_info_schema(m: &mut Database, db: &Database, schema: &str) {
             Value::Null, Value::Null, Value::Null, t("utf8mb4_general_ci"), Value::Null, t(""), t(""),
         ]);
         let idx = tb.index_info();
+        let pkc = tb.primary_columns();
         for (pos, c) in tb.columns.iter().enumerate() {
-            let key = if c.primary_key {
+            let key = if pkc.contains(&c.name) {
                 "PRI"
-            } else if idx.iter().any(|i| i.2 && i.1 == c.name) {
+            } else if idx.iter().any(|i| i.2 && i.1.len() == 1 && i.1[0] == c.name) {
                 "UNI"
-            } else if idx.iter().any(|i| i.1 == c.name) {
+            } else if idx.iter().any(|i| i.1[0] == c.name) {
                 "MUL"
             } else {
                 ""
@@ -1607,12 +1613,19 @@ fn build_info_schema(m: &mut Database, db: &Database, schema: &str) {
                 rcrows.push(vec![t("def"), s(), t(&cname), t("def"), s(), t("PRIMARY"), t("NONE"), t("RESTRICT"), t("RESTRICT"), t(&tb.name), t(pt)]);
             }
         }
-        for (name, col, unique) in idx {
-            let nullable = tb.columns.iter().find(|c| c.name == col).map_or(true, |c| !c.not_null);
-            srows.push(stat_row(schema, &tb.name, &name, &col, !unique, nullable, n));
+        for (name, cols, unique, primary) in idx {
+            let name = if primary { "PRIMARY".to_string() } else { name };
+            for (i, col) in cols.iter().enumerate() {
+                let nullable = tb.columns.iter().find(|c| c.name == *col).map_or(true, |c| !c.not_null);
+                let mut r = stat_row(schema, &tb.name, &name, col, !unique, nullable, n);
+                r[6] = Value::Int(i as i64 + 1);
+                srows.push(r);
+                if unique {
+                    krows.push(vec![t("def"), s(), t(&name), t("def"), s(), t(&tb.name), t(col), Value::Int(i as i64 + 1), Value::Null, Value::Null, Value::Null, Value::Null]);
+                }
+            }
             if unique {
-                krows.push(vec![t("def"), s(), t(&name), t("def"), s(), t(&tb.name), t(&col), Value::Int(1), Value::Null, Value::Null, Value::Null, Value::Null]);
-                tcrows.push(vec![t("def"), s(), t(&name), s(), t(&tb.name), t("UNIQUE"), t("YES")]);
+                tcrows.push(vec![t("def"), s(), t(&name), s(), t(&tb.name), t(if primary { "PRIMARY KEY" } else { "UNIQUE" }), t("YES")]);
             }
         }
     }
@@ -2082,8 +2095,13 @@ fn mysql_ddl(t: &crate::engine::Table) -> String {
     if let Some(pk) = t.columns.iter().find(|c| c.primary_key) {
         lines.push(format!("  PRIMARY KEY (`{}`)", pk.name));
     }
-    for (name, col, unique) in t.index_info() {
-        lines.push(format!("  {}KEY `{}` (`{}`)", if unique { "UNIQUE " } else { "" }, name, col));
+    for (name, cols, unique, primary) in t.index_info() {
+        let cols = cols.iter().map(|c| format!("`{}`", c)).collect::<Vec<_>>().join(",");
+        if primary {
+            lines.push(format!("  PRIMARY KEY ({})", cols));
+        } else {
+            lines.push(format!("  {}KEY `{}` ({})", if unique { "UNIQUE " } else { "" }, name, cols));
+        }
     }
     for c in &t.columns {
         if let Some((pt, pc)) = &c.references {

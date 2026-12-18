@@ -248,7 +248,7 @@ pub enum ConflictAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnConflict {
     /// Kolom target konflik (None = constraint unik mana pun).
-    pub target: Option<String>,
+    pub target: Option<Vec<String>>,
     pub action: ConflictAction,
 }
 
@@ -331,7 +331,7 @@ pub enum AlterAction {
     SetNotNull(String, bool),
     AlterType(String, DataType),
     AddCheck(Option<String>, Expr),
-    AddUnique(Option<String>, String),
+    AddUnique(Option<String>, Vec<String>),
     AddForeignKey(String, String, Option<String>),
     DropConstraint(String, bool),
 }
@@ -408,6 +408,37 @@ pub struct Select {
     pub offset: Option<Expr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyKind {
+    Primary,
+    Unique,
+    Index,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyDef {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub kind: KeyKind,
+}
+
+impl fmt::Display for KeyDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cols: Vec<String> = self.columns.iter().map(|c| quote_ident(c)).collect();
+        if let (Some(n), true) = (&self.name, self.kind != KeyKind::Index) {
+            write!(f, "CONSTRAINT {} ", quote_ident(n))?;
+        }
+        match self.kind {
+            KeyKind::Primary => write!(f, "PRIMARY KEY ({})", cols.join(", ")),
+            KeyKind::Unique => write!(f, "UNIQUE ({})", cols.join(", ")),
+            KeyKind::Index => match &self.name {
+                Some(n) => write!(f, "INDEX {} ({})", quote_ident(n), cols.join(", ")),
+                None => write!(f, "INDEX ({})", cols.join(", ")),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable {
@@ -415,6 +446,8 @@ pub enum Statement {
         columns: Vec<ColumnDef>,
         /// CHECK tingkat tabel: (nama constraint, ekspresi)
         checks: Vec<(String, Expr)>,
+        /// PRIMARY KEY/UNIQUE/INDEX tingkat tabel (multi-kolom atau bernama)
+        keys: Vec<KeyDef>,
         if_not_exists: bool,
     },
     DropTable {
@@ -434,7 +467,7 @@ pub enum Statement {
     CreateIndex {
         name: String,
         table: String,
-        column: String,
+        columns: Vec<String>,
         if_not_exists: bool,
         unique: bool,
     },
@@ -911,13 +944,16 @@ impl fmt::Display for Statement {
     /// Hanya statement yang mengubah data yang perlu dikonversi (untuk WAL).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Statement::CreateTable { name, columns, checks, .. } => {
+            Statement::CreateTable { name, columns, checks, keys, .. } => {
                 write!(f, "CREATE TABLE {} (", quote_ident(name))?;
                 for (i, c) in columns.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
                     write!(f, "{}", c)?;
+                }
+                for k in keys {
+                    write!(f, ", {}", k)?;
                 }
                 for (n, e) in checks {
                     write!(f, ", CONSTRAINT {} CHECK ({})", quote_ident(n), e)?;
@@ -990,10 +1026,13 @@ impl fmt::Display for Statement {
                         Some(n) => write!(f, "ADD CONSTRAINT {} CHECK ({})", quote_ident(n), e),
                         None => write!(f, "ADD CHECK ({})", e),
                     },
-                    AlterAction::AddUnique(n, c) => match n {
-                        Some(n) => write!(f, "ADD CONSTRAINT {} UNIQUE ({})", quote_ident(n), quote_ident(c)),
-                        None => write!(f, "ADD UNIQUE ({})", quote_ident(c)),
-                    },
+                    AlterAction::AddUnique(n, c) => {
+                        let c = c.iter().map(|x| quote_ident(x)).collect::<Vec<_>>().join(", ");
+                        match n {
+                            Some(n) => write!(f, "ADD CONSTRAINT {} UNIQUE ({})", quote_ident(n), c),
+                            None => write!(f, "ADD UNIQUE ({})", c),
+                        }
+                    }
                     AlterAction::AddForeignKey(c, t, pc) => {
                         write!(f, "ADD FOREIGN KEY ({}) REFERENCES {}", quote_ident(c), quote_ident(t))?;
                         if let Some(pc) = pc {
@@ -1021,7 +1060,7 @@ impl fmt::Display for Statement {
             Statement::CreateIndex {
                 name,
                 table,
-                column,
+                columns,
                 unique,
                 if_not_exists,
             } => write!(
@@ -1031,7 +1070,7 @@ impl fmt::Display for Statement {
                 if *if_not_exists { "IF NOT EXISTS " } else { "" },
                 quote_ident(name),
                 quote_ident(table),
-                quote_ident(column)
+                columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")
             ),
             Statement::DropIndex { name, .. } => write!(f, "DROP INDEX {}", quote_ident(name)),
             Statement::Insert {

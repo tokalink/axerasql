@@ -130,9 +130,61 @@ impl Column {
 #[derive(Clone)]
 pub(crate) struct Index {
     name: String,
+    /// kolom pertama (kolom satu-satunya untuk index biasa)
     col: usize,
+    /// semua kolom index, berurutan
+    cols: Vec<usize>,
     set: BTreeSet<(Key, usize)>,
     unique: bool,
+    /// PRIMARY KEY gabungan (multi-kolom)
+    primary: bool,
+}
+
+/// Cari nilai duplikat untuk index UNIQUE di seluruh baris (None = aman).
+pub(crate) fn index_dup(rows: &[Option<Vec<Value>>], idx: &Index) -> Option<Value> {
+    let mut seen = HashSet::new();
+    for r in rows.iter().flatten() {
+        if !idx.has_null(r) && !seen.insert(idx.key_of(r)) {
+            return Some(idx.show(r));
+        }
+    }
+    None
+}
+
+impl Index {
+    pub(crate) fn new(name: String, cols: Vec<usize>, unique: bool, primary: bool) -> Index {
+        Index { name, col: cols[0], cols, set: BTreeSet::new(), unique, primary }
+    }
+
+    /// Index satu kolom pada kolom `c`?
+    #[inline]
+    fn single(&self, c: usize) -> bool {
+        self.cols.len() == 1 && self.col == c
+    }
+
+    #[inline]
+    fn key_of(&self, row: &[Value]) -> Key {
+        if self.cols.len() == 1 {
+            row[self.col].key()
+        } else {
+            Key::Tuple(self.cols.iter().map(|c| row[*c].key()).collect())
+        }
+    }
+
+    /// Ada NULL di salah satu kolom? (NULL tidak pernah bentrok pada UNIQUE)
+    fn has_null(&self, row: &[Value]) -> bool {
+        self.cols.iter().any(|c| row[*c].is_null())
+    }
+
+    /// Nilai kunci untuk pesan error.
+    fn show(&self, row: &[Value]) -> Value {
+        if self.cols.len() == 1 {
+            row[self.col].clone()
+        } else {
+            let parts: Vec<String> = self.cols.iter().map(|c| row[*c].to_string()).collect();
+            Value::Text(format!("({})", parts.join(", ")))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -196,12 +248,27 @@ impl Table {
         self.pk.is_some() || !self.indexes.is_empty()
     }
 
-    /// Index sekunder: (nama, kolom, unik).
-    pub fn index_info(&self) -> Vec<(String, String, bool)> {
+    /// Index sekunder: (nama, kolom-kolom, unik, primary gabungan).
+    pub fn index_info(&self) -> Vec<(String, Vec<String>, bool, bool)> {
         self.indexes
             .iter()
-            .map(|i| (i.name.clone(), self.columns[i.col].name.clone(), i.unique))
+            .map(|i| {
+                let cols = i.cols.iter().map(|c| self.columns[*c].name.clone()).collect();
+                (i.name.clone(), cols, i.unique, i.primary)
+            })
             .collect()
+    }
+
+    /// Kolom PRIMARY KEY (satu kolom atau gabungan).
+    pub fn primary_columns(&self) -> Vec<String> {
+        if let Some(p) = self.pk {
+            return vec![self.columns[p].name.clone()];
+        }
+        self.indexes
+            .iter()
+            .find(|i| i.primary)
+            .map(|i| i.cols.iter().map(|c| self.columns[*c].name.clone()).collect())
+            .unwrap_or_default()
     }
 
     /// Nilai AUTO_INCREMENT berikutnya.
@@ -215,6 +282,21 @@ impl Table {
             name: self.name.clone(),
             columns: self.columns.iter().map(|c| c.to_def()).collect(),
             checks: self.checks.clone(),
+            keys: self
+                .indexes
+                .iter()
+                .map(|i| KeyDef {
+                    name: Some(i.name.clone()),
+                    columns: i.cols.iter().map(|c| self.columns[*c].name.clone()).collect(),
+                    kind: if i.primary {
+                        KeyKind::Primary
+                    } else if i.unique {
+                        KeyKind::Unique
+                    } else {
+                        KeyKind::Index
+                    },
+                })
+                .collect(),
             if_not_exists: false,
         }
         .to_string()
@@ -229,7 +311,7 @@ impl Table {
             self.pk_index.insert(row[pk].key(), slot);
         }
         for idx in &mut self.indexes {
-            idx.set.insert((row[idx.col].key(), slot));
+            idx.set.insert((idx.key_of(row), slot));
         }
     }
 
@@ -242,8 +324,8 @@ impl Table {
             }
         }
         for idx in &mut self.indexes {
-            let k = row[idx.col].key();
-            if keep.map_or(true, |kp| kp[idx.col].key() != k) {
+            let k = idx.key_of(row);
+            if keep.map_or(true, |kp| idx.key_of(kp) != k) {
                 idx.set.remove(&(k, slot));
             }
         }
@@ -491,12 +573,62 @@ impl Table {
             }
         }
 
-        // 2) index B-Tree sekunder: =, <, <=, >, >=
+        // 2) index gabungan: kesetaraan pada semua kolom (atau awalannya)
+        let mut best: Option<(&Index, Vec<Key>)> = None;
+        for idx in self.indexes.iter().filter(|i| i.cols.len() > 1) {
+            let mut pre = Vec::new();
+            for &c in &idx.cols {
+                let v = conjuncts.iter().find_map(|e| match column_vs_literal(e) {
+                    Some((col, BinOp::Eq, v)) if col == c => Some(v),
+                    _ => None,
+                });
+                let Some(v) = v else { break };
+                if v.is_null() {
+                    return Access::Slots(vec![]);
+                }
+                match coerce(v.clone(), self.columns[c].dtype) {
+                    Ok(v) => pre.push(v.key()),
+                    Err(_) => break,
+                }
+            }
+            if !pre.is_empty() && best.as_ref().map_or(true, |(_, b)| pre.len() > b.len()) {
+                best = Some((idx, pre));
+            }
+        }
+        let prefix_scan = |idx: &Index, pre: Vec<Key>| -> Access {
+            let n = pre.len();
+            let start = Key::Tuple(pre);
+            let Key::Tuple(p) = &start else { unreachable!() };
+            let mut slots: Vec<usize> = idx
+                .set
+                .range((Bound::Included((start.clone(), 0)), Bound::Unbounded))
+                .take_while(|(k, _)| matches!(k, Key::Tuple(t) if t.len() >= n && t[..n] == p[..]))
+                .map(|(_, s)| *s)
+                .collect();
+            slots.sort_unstable();
+            slots.dedup();
+            Access::Slots(slots)
+        };
+        let mut best = match best {
+            Some((idx, pre)) if pre.len() == idx.cols.len() => return prefix_scan(idx, pre),
+            b => b,
+        };
+
+        // 3) index B-Tree satu kolom: = dulu, lalu awalan index gabungan, lalu rentang
+        for pass in 0..2 {
+            if pass == 1 {
+                if let Some((idx, pre)) = best.take() {
+                    return prefix_scan(idx, pre);
+                }
+            }
         for c in &conjuncts {
             let Some((col, op, v)) = column_vs_literal(c) else {
                 continue;
             };
-            let Some(idx) = self.indexes.iter().find(|i| i.col == col) else {
+            if pass == 0 && op != BinOp::Eq {
+                continue;
+            }
+            let Some(idx) = self.indexes.iter().find(|i| i.single(col)) else {
                 continue;
             };
             if v.is_null() {
@@ -521,6 +653,7 @@ impl Table {
             slots.sort_unstable();
             slots.dedup();
             return Access::Slots(slots);
+        }
         }
         Access::FullScan
     }
@@ -1188,7 +1321,7 @@ impl Database {
             Statement::CreateIndex {
                 name,
                 table,
-                column,
+                columns,
                 if_not_exists,
                 unique,
             } => {
@@ -1209,37 +1342,32 @@ impl Database {
                 if let Some(o) = t.other_owner(tx) {
                     return Err(DbError::wait(o));
                 }
-                let col = t.col_index(column).ok_or_else(|| {
-                    DbError::new("42703", format!("kolom \"{}\" tidak ada", column))
-                })?;
-                let mut set = BTreeSet::new();
+                let mut cols = Vec::with_capacity(columns.len());
+                for column in columns {
+                    cols.push(t.col_index(column).ok_or_else(|| {
+                        DbError::new("42703", format!("kolom \"{}\" tidak ada", column))
+                    })?);
+                }
+                let mut idx = Index::new(name.clone(), cols, *unique, false);
+                if *unique {
+                    if let Some(v) = index_dup(&t.rows, &idx) {
+                        return Err(DbError::new(
+                            "23505",
+                            format!("tidak bisa membuat UNIQUE index \"{}\": nilai {} duplikat", name, v),
+                        ));
+                    }
+                }
                 for (s, r) in t.rows.iter().enumerate() {
                     if let Some(r) = r {
-                        set.insert((r[col].key(), s));
+                        idx.set.insert((idx.key_of(r), s));
                     }
                 }
                 for (s, (_, before)) in &t.dirty {
                     if let Some(b) = before {
-                        set.insert((b[col].key(), *s));
+                        idx.set.insert((idx.key_of(b), *s));
                     }
                 }
-                if *unique {
-                    let mut seen = HashSet::new();
-                    for r in t.rows.iter().flatten() {
-                        if !r[col].is_null() && !seen.insert(r[col].key()) {
-                            return Err(DbError::new(
-                                "23505",
-                                format!("tidak bisa membuat UNIQUE index \"{}\": nilai {} duplikat", name, r[col]),
-                            ));
-                        }
-                    }
-                }
-                t.indexes.push(Index {
-                    name: name.clone(),
-                    col,
-                    set,
-                    unique: *unique,
-                });
+                t.indexes.push(idx);
                 self.log_ddl(
                     tx,
                     stmt,
@@ -2250,14 +2378,24 @@ impl Database {
                     })
                     .collect(),
                 checks: t.checks.clone(),
+                keys: t
+                    .indexes
+                    .iter()
+                    .filter(|i| i.primary)
+                    .map(|i| KeyDef {
+                        name: Some(i.name.clone()),
+                        columns: i.cols.iter().map(|c| t.columns[*c].name.clone()).collect(),
+                        kind: KeyKind::Primary,
+                    })
+                    .collect(),
                 if_not_exists: false,
             };
             enc.sql(&create.to_string());
-            for idx in &t.indexes {
+            for idx in t.indexes.iter().filter(|i| !i.primary) {
                 let ci = Statement::CreateIndex {
                     name: idx.name.clone(),
                     table: t.name.clone(),
-                    column: t.columns[idx.col].name.clone(),
+                    columns: idx.cols.iter().map(|c| t.columns[*c].name.clone()).collect(),
                     if_not_exists: true,
                     unique: idx.unique,
                 };
@@ -2982,5 +3120,61 @@ mod tests {
             assert_eq!(ra, rb, "{a}");
             assert!(!ra.is_empty());
         }
+    }
+
+    #[test]
+    fn composite_keys() {
+        let dir = std::env::temp_dir().join(format!("axck{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut db = Database::open(&dir, false).unwrap();
+            db.run_sql("CREATE TABLE saldo (cabang INT, akun INT, periode TEXT, nilai DECIMAL(18,2), PRIMARY KEY (cabang, akun, periode), KEY idx_ap (akun, periode))").unwrap();
+            db.run_sql("CREATE TABLE u (a INT, b TEXT, c INT, CONSTRAINT u_ab UNIQUE (a, b))").unwrap();
+            db.run_sql("INSERT INTO saldo VALUES (1,100,'2024-01',10),(1,100,'2024-02',20),(1,200,'2024-01',5),(2,100,'2024-01',7)").unwrap();
+            // duplikat PK gabungan ditolak, NULL ditolak (NOT NULL)
+            assert_eq!(db.run_sql("INSERT INTO saldo VALUES (1,100,'2024-01',1)").unwrap_err().code, "23505");
+            assert!(db.run_sql("INSERT INTO saldo VALUES (1,NULL,'2024-01',1)").is_err());
+            // UNIQUE gabungan: NULL boleh berulang
+            db.run_sql("INSERT INTO u VALUES (1,'x',1),(1,'y',2),(1,NULL,3),(1,NULL,4)").unwrap();
+            assert_eq!(db.run_sql("INSERT INTO u VALUES (1,'x',9)").unwrap_err().code, "23505");
+            assert_eq!(db.run_sql("UPDATE u SET b = 'x' WHERE c = 2").unwrap_err().code, "23505");
+            // ON CONFLICT dengan target gabungan
+            db.run_sql("INSERT INTO saldo VALUES (1,100,'2024-01',99) ON CONFLICT (cabang, akun, periode) DO UPDATE SET nilai = saldo.nilai + excluded.nilai").unwrap();
+            db.run_sql("INSERT INTO u VALUES (1,'x',50) ON CONFLICT DO NOTHING").unwrap();
+            assert!(db.run_sql("INSERT INTO u VALUES (1,'x',50) ON CONFLICT (a) DO NOTHING").is_err());
+            db.run_sql("CREATE INDEX saldo_per ON saldo (periode, cabang)").unwrap();
+            db.run_sql("ALTER TABLE u ADD CONSTRAINT u_bc UNIQUE (b, c)").unwrap();
+            assert!(db.run_sql("CREATE UNIQUE INDEX bad ON saldo (cabang)").is_err());
+        }
+        // replay WAL
+        let mut db = Database::open(&dir, false).unwrap();
+        let chk = |db: &mut Database| {
+            assert_eq!(qt(db, "SELECT nilai FROM saldo WHERE cabang = 1 AND akun = 100 AND periode = '2024-01'"), vec![vec!["109.00"]]);
+            assert_eq!(qt(db, "SELECT sum(nilai) FROM saldo WHERE cabang = 1 AND akun = 100"), vec![vec!["129.00"]]);
+            assert_eq!(qt(db, "SELECT count(*) FROM saldo WHERE akun = 100 AND periode = '2024-01'"), vec![vec!["2"]]);
+            assert_eq!(qt(db, "SELECT count(*) FROM saldo WHERE periode = '2024-01'"), vec![vec!["3"]]);
+            assert_eq!(qt(db, "SELECT count(*) FROM saldo WHERE cabang = 1"), vec![vec!["3"]]);
+            assert_eq!(qt(db, "SELECT c FROM u WHERE a = 1 AND b = 'x'"), vec![vec!["1"]]);
+            assert_eq!(db.run_sql("INSERT INTO saldo VALUES (2,100,'2024-01',1)").unwrap_err().code, "23505");
+            assert_eq!(db.run_sql("INSERT INTO u VALUES (5,'y',2)").unwrap_err().code, "23505");
+        };
+        chk(&mut db);
+        let ddl = db.table("saldo").unwrap().ddl();
+        assert!(ddl.contains("PRIMARY KEY (\"cabang\", \"akun\", \"periode\")") || ddl.contains("PRIMARY KEY (cabang, akun, periode)"), "{ddl}");
+        db.run_sql("CHECKPOINT").unwrap();
+        drop(db);
+        let mut db = Database::open(&dir, false).unwrap();
+        chk(&mut db);
+        // DROP COLUMN membuang index gabungan yang memakainya
+        db.run_sql("ALTER TABLE u DROP COLUMN c").unwrap();
+        db.run_sql("INSERT INTO u VALUES (7,'q')").unwrap();
+        assert_eq!(db.run_sql("INSERT INTO u VALUES (7,'q')").unwrap_err().code, "23505");
+        // transaksi + rollback tetap menjaga index
+        db.run_sql("BEGIN").unwrap();
+        db.run_sql("DELETE FROM saldo WHERE cabang = 1 AND akun = 100").unwrap();
+        db.run_sql("INSERT INTO saldo VALUES (1,100,'2024-01',1)").unwrap();
+        db.run_sql("ROLLBACK").unwrap();
+        assert_eq!(qt(&mut db, "SELECT sum(nilai) FROM saldo WHERE cabang = 1 AND akun = 100"), vec![vec!["129.00"]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -86,19 +86,18 @@ impl Table {
     ) -> Result<(), DbError> {
         for idx in self.indexes.iter().filter(|i| i.unique) {
             if let Some(ch) = changed {
-                if !ch.contains(&idx.col) {
+                if !idx.cols.iter().any(|c| ch.contains(c)) {
                     continue;
                 }
             }
             let mut batch: HashSet<Key> = HashSet::new();
             for row in rows {
-                let v = &row[idx.col];
-                if v.is_null() {
+                if idx.has_null(row) {
                     continue; // NULL tidak dianggap sama (standar SQL)
                 }
-                let k = v.key();
+                let k = idx.key_of(row);
                 if !batch.insert(k.clone()) {
-                    return Err(dup_err(&idx.name, v));
+                    return Err(dup_err(&idx.name, &idx.show(row)));
                 }
                 for (_, s) in idx.set.range((k.clone(), 0)..=(k.clone(), usize::MAX)) {
                     if skip.contains(s) {
@@ -107,8 +106,8 @@ impl Table {
                     if let Some(o) = self.conflict(*s, tx) {
                         return Err(DbError::wait(o));
                     }
-                    if matches!(&self.rows[*s], Some(r) if r[idx.col].key() == k) {
-                        return Err(dup_err(&idx.name, v));
+                    if matches!(&self.rows[*s], Some(r) if idx.key_of(r) == k) {
+                        return Err(dup_err(&idx.name, &idx.show(row)));
                     }
                 }
             }
@@ -122,7 +121,7 @@ impl Table {
         let k = v.key();
         let slots: Vec<usize> = if self.pk == Some(col) {
             self.pk_index.get(&k).copied().into_iter().collect()
-        } else if let Some(idx) = self.indexes.iter().find(|i| i.col == col) {
+        } else if let Some(idx) = self.indexes.iter().find(|i| i.single(col)) {
             idx.set
                 .range((k.clone(), 0)..=(k.clone(), usize::MAX))
                 .map(|(_, s)| *s)
@@ -153,49 +152,69 @@ impl Table {
         &self,
         tx: TxId,
         row: &[Value],
-        target: Option<&str>,
+        target: Option<&[String]>,
         batch: &[Vec<Value>],
     ) -> Result<Conflict, DbError> {
-        let mut cols: Vec<usize> = Vec::new();
+        // kunci yang diperiksa: PRIMARY KEY satu kolom dan/atau index UNIQUE (bisa gabungan)
+        let mut use_pk = false;
+        let mut idxs: Vec<&Index> = Vec::new();
         match target {
-            Some(c) => {
-                let ci = self.col_index(plain_name(c)).ok_or_else(|| col_err(c))?;
-                if self.pk != Some(ci) && !self.indexes.iter().any(|i| i.unique && i.col == ci) {
+            Some(cs) => {
+                let mut cis = Vec::with_capacity(cs.len());
+                for c in cs {
+                    cis.push(self.col_index(plain_name(c)).ok_or_else(|| col_err(c))?);
+                }
+                let same = |i: &Index| {
+                    i.unique && i.cols.len() == cis.len() && cis.iter().all(|c| i.cols.contains(c))
+                };
+                if cis.len() == 1 && self.pk == Some(cis[0]) {
+                    use_pk = true;
+                } else if let Some(i) = self.indexes.iter().find(|i| same(i)) {
+                    idxs.push(i);
+                } else {
                     return Err(DbError::new(
                         "42P10",
-                        format!("kolom \"{}\" bukan PRIMARY KEY/UNIQUE untuk ON CONFLICT", c),
+                        format!("kolom ({}) bukan PRIMARY KEY/UNIQUE untuk ON CONFLICT", cs.join(", ")),
                     ));
                 }
-                cols.push(ci);
             }
             None => {
-                cols.extend(self.pk);
-                cols.extend(self.indexes.iter().filter(|i| i.unique).map(|i| i.col));
+                use_pk = self.pk.is_some();
+                idxs.extend(self.indexes.iter().filter(|i| i.unique));
             }
         }
-        for ci in cols {
+        if use_pk {
+            let ci = self.pk.unwrap();
             let v = &row[ci];
-            if v.is_null() {
+            if !v.is_null() {
+                let k = v.key();
+                if batch.iter().any(|b| b[ci].key() == k) {
+                    return Ok(Conflict::Batch);
+                }
+                if let Some(&s) = self.pk_index.get(&k) {
+                    if let Some(o) = self.conflict(s, tx) {
+                        return Err(DbError::wait(o));
+                    }
+                    if matches!(&self.rows[s], Some(r) if r[ci].key() == k) {
+                        return Ok(Conflict::Existing(s));
+                    }
+                }
+            }
+        }
+        for idx in idxs {
+            if idx.has_null(row) {
                 continue;
             }
-            let k = v.key();
-            if batch.iter().any(|b| b[ci].key() == k) {
+            let k = idx.key_of(row);
+            if batch.iter().any(|b| idx.key_of(b) == k) {
                 return Ok(Conflict::Batch);
             }
-            let slots: Vec<usize> = if self.pk == Some(ci) {
-                self.pk_index.get(&k).copied().into_iter().collect()
-            } else {
-                self.indexes
-                    .iter()
-                    .filter(|i| i.col == ci)
-                    .flat_map(|i| i.set.range((k.clone(), 0)..=(k.clone(), usize::MAX)).map(|(_, s)| *s))
-                    .collect()
-            };
+            let slots: Vec<usize> = idx.set.range((k.clone(), 0)..=(k.clone(), usize::MAX)).map(|(_, s)| *s).collect();
             for s in slots {
                 if let Some(o) = self.conflict(s, tx) {
                     return Err(DbError::wait(o));
                 }
-                if matches!(&self.rows[s], Some(r) if r[ci].key() == k) {
+                if matches!(&self.rows[s], Some(r) if idx.key_of(r) == k) {
                     return Ok(Conflict::Existing(s));
                 }
             }
@@ -371,7 +390,7 @@ impl Database {
         tx: TxId,
         stmt: &Statement,
     ) -> Result<QueryResult, DbError> {
-        let Statement::CreateTable { name, columns, checks, if_not_exists } = stmt else {
+        let Statement::CreateTable { name, columns, checks, keys, if_not_exists } = stmt else {
             unreachable!()
         };
         if self.tables.contains_key(name) {
@@ -415,12 +434,36 @@ impl Database {
         t.bound_checks()?;
         for c in columns.iter().filter(|c| c.unique && !c.primary_key) {
             let col = t.col_index(&c.name).unwrap();
-            t.indexes.push(Index {
-                name: format!("{}_{}_key", name, c.name),
-                col,
-                set: BTreeSet::new(),
-                unique: true,
-            });
+            t.indexes.push(Index::new(format!("{}_{}_key", name, c.name), vec![col], true, false));
+        }
+        // PRIMARY KEY / UNIQUE / INDEX tingkat tabel (bisa multi-kolom)
+        for k in keys {
+            let mut cols = Vec::with_capacity(k.columns.len());
+            for c in &k.columns {
+                let ci = t.col_index(c).ok_or_else(|| col_err(c))?;
+                if k.kind == KeyKind::Primary {
+                    t.columns[ci].not_null = true;
+                }
+                cols.push(ci);
+            }
+            let (suffix, unique, primary) = match k.kind {
+                KeyKind::Primary => ("pkey", true, true),
+                KeyKind::Unique => ("key", true, false),
+                KeyKind::Index => ("idx", false, false),
+            };
+            let mut iname = match (&k.name, k.kind) {
+                (Some(n), _) => n.clone(),
+                (None, KeyKind::Primary) => format!("{}_pkey", name),
+                (None, _) => format!("{}_{}_{}", name, k.columns.join("_"), suffix),
+            };
+            // nama index MySQL hanya unik per tabel; di sini global -> beri awalan tabel bila bentrok
+            if self.tables.values().any(|x| x.indexes.iter().any(|i| i.name == iname)) {
+                iname = format!("{}_{}", name, iname);
+            }
+            if t.indexes.iter().any(|i| i.name == iname) {
+                return Err(DbError::new("42P07", format!("index \"{}\" sudah ada", iname)));
+            }
+            t.indexes.push(Index::new(iname, cols, unique, primary));
         }
         for c in columns {
             if let Some((pt, pc)) = &c.references {
@@ -449,7 +492,7 @@ impl Database {
                 DbError::new("42830", format!("tabel \"{}\" tidak punya PRIMARY KEY untuk dirujuk", pt))
             })?,
         };
-        let ok = parent.pk == Some(pci) || parent.indexes.iter().any(|i| i.unique && i.col == pci);
+        let ok = parent.pk == Some(pci) || parent.indexes.iter().any(|i| i.unique && i.single(pci));
         if !ok {
             return Err(DbError::new(
                 "42830",
@@ -471,13 +514,8 @@ impl Database {
             ));
         }
         t.columns[ci].references = Some((pt.to_string(), pname));
-        if t.pk != Some(ci) && !t.indexes.iter().any(|i| i.col == ci) {
-            let mut idx = Index {
-                name: format!("{}_{}_fkey_idx", t.name, t.columns[ci].name),
-                col: ci,
-                set: BTreeSet::new(),
-                unique: false,
-            };
+        if t.pk != Some(ci) && !t.indexes.iter().any(|i| i.single(ci)) {
+            let mut idx = Index::new(format!("{}_{}_fkey_idx", t.name, t.columns[ci].name), vec![ci], false, false);
             for (s, r) in t.rows.iter().enumerate() {
                 if let Some(r) = r {
                     idx.set.insert((r[ci].key(), s));
@@ -622,7 +660,7 @@ impl Database {
                     self.validate_checks(tx, t)?;
                 }
                 if def.unique {
-                    self.add_unique_index(tx, t, None, &def.name)?;
+                    self.add_unique_index(tx, t, None, std::slice::from_ref(&def.name))?;
                 }
                 if let Some((pt, pc)) = &def.references {
                     self.add_foreign_key(t, ci, pt, pc.as_deref())?;
@@ -652,11 +690,14 @@ impl Database {
                     Ok(())
                 })?;
                 t.columns.remove(ci);
-                t.indexes.retain(|i| i.col != ci);
+                t.indexes.retain(|i| !i.cols.contains(&ci));
                 for i in &mut t.indexes {
-                    if i.col > ci {
-                        i.col -= 1;
+                    for c in &mut i.cols {
+                        if *c > ci {
+                            *c -= 1;
+                        }
                     }
+                    i.col = i.cols[0];
                 }
                 t.pk = match t.pk {
                     Some(p) if p == ci => None,
@@ -742,12 +783,17 @@ impl Database {
                 }
                 t.rebuild_indexes();
                 // UNIQUE/PK bisa jadi bentrok setelah konversi (mis. 1.4 dan 1.2 -> 1)
-                if t.pk == Some(ci) || t.indexes.iter().any(|i| i.unique && i.col == ci) {
+                if t.pk == Some(ci) {
                     let mut seen = HashSet::new();
                     for r in t.rows.iter().flatten() {
                         if !r[ci].is_null() && !seen.insert(r[ci].key()) {
                             return Err(dup_err(&cname, &r[ci]));
                         }
+                    }
+                }
+                for idx in t.indexes.iter().filter(|i| i.unique && i.cols.contains(&ci)) {
+                    if let Some(v) = index_dup(&t.rows, idx) {
+                        return Err(dup_err(&idx.name, &v));
                     }
                 }
             }
@@ -803,20 +849,21 @@ impl Database {
         _tx: TxId,
         t: &mut Table,
         name: Option<String>,
-        col: &str,
+        cols: &[String],
     ) -> Result<(), DbError> {
-        let ci = t.col_index(col).ok_or_else(|| col_err(col))?;
-        let name = name.unwrap_or_else(|| format!("{}_{}_key", t.name, col));
+        let mut cis = Vec::with_capacity(cols.len());
+        for c in cols {
+            cis.push(t.col_index(c).ok_or_else(|| col_err(c))?);
+        }
+        let name = name.unwrap_or_else(|| format!("{}_{}_key", t.name, cols.join("_")));
         if self.tables.values().chain(std::iter::once(&*t)).any(|x| x.indexes.iter().any(|i| i.name == name)) {
             return Err(DbError::new("42P07", format!("index \"{}\" sudah ada", name)));
         }
-        let mut seen = HashSet::new();
-        for r in t.rows.iter().flatten() {
-            if !r[ci].is_null() && !seen.insert(r[ci].key()) {
-                return Err(dup_err(&name, &r[ci]));
-            }
+        let idx = Index::new(name, cis, true, false);
+        if let Some(v) = index_dup(&t.rows, &idx) {
+            return Err(dup_err(&idx.name, &v));
         }
-        t.indexes.push(Index { name, col: ci, set: BTreeSet::new(), unique: true });
+        t.indexes.push(idx);
         t.rebuild_indexes();
         Ok(())
     }

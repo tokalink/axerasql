@@ -449,6 +449,8 @@ pub enum Key {
     Date(i32),
     Ts(i64),
     Text(String),
+    /// Kunci gabungan untuk index multi-kolom (urutan leksikografis).
+    Tuple(Vec<Key>),
 }
 
 impl Key {
@@ -462,6 +464,7 @@ impl Key {
             Key::Date(_) => 5,
             Key::Ts(_) => 6,
             Key::Text(_) => 7,
+            Key::Tuple(_) => 8,
         }
     }
 }
@@ -476,6 +479,7 @@ impl Ord for Key {
             (Key::Date(a), Key::Date(b)) => a.cmp(b),
             (Key::Ts(a), Key::Ts(b)) => a.cmp(b),
             (Key::Text(a), Key::Text(b)) => a.cmp(b),
+            (Key::Tuple(a), Key::Tuple(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
     }

@@ -607,7 +607,7 @@ impl Database {
                 _ => None,
             };
             let indexed = idx_col.map_or(false, |c| {
-                right_t.pk == Some(c) || right_t.indexes.iter().any(|i| i.col == c)
+                right_t.pk == Some(c) || right_t.indexes.iter().any(|i| i.single(c))
             });
             if indexed && !keep_right && cur.len().saturating_mul(8) < right_t.live.max(64) {
                 let c = idx_col.unwrap();
@@ -621,7 +621,7 @@ impl Database {
                             let slots: Vec<usize> = if right_t.pk == Some(c) {
                                 right_t.pk_index.get(&k0).copied().into_iter().collect()
                             } else {
-                                let idx = right_t.indexes.iter().find(|i| i.col == c).unwrap();
+                                let idx = right_t.indexes.iter().find(|i| i.single(c)).unwrap();
                                 idx.set
                                     .range((k0.clone(), 0)..=(k0.clone(), usize::MAX))
                                     .map(|(_, s)| *s)
