@@ -1,0 +1,13 @@
+{
+  "name": "axerasql-contoh-node",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "pg": "node pg.js",
+    "mysql": "node mysql2.js"
+  },
+  "dependencies": {
+    "mysql2": "^3.27.0",
+    "pg": "^8.23.1"
+  }
+}

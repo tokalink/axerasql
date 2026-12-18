@@ -71,10 +71,18 @@ const conn = await mysql.createConnection({ host: '127.0.0.1', port: 3306, user:
 let (client, conn) = tokio_postgres::connect("host=127.0.0.1 port=5433 user=admin password=pw", NoTls).await?;
 ```
 
-**Navicat / DBeaver / pgAdmin**: pilih koneksi PostgreSQL (port 5433) atau MySQL (port 3306).
+**Navicat / DBeaver / HeidiSQL / pgAdmin** (langkah rinci di [docs/GUI.md](docs/GUI.md)): pilih koneksi PostgreSQL (port 5433) atau MySQL (port 3306).
 Tab tabel, kolom, index, DDL, dan data sudah bisa dibuka.
 
-Contoh yang diuji otomatis ada di folder `clients/`.
+Contoh lengkap (CRUD, transaksi, DECIMAL) untuk PHP, Go, Node.js, dan Rust ada di
+[`examples/`](examples) dan dijelaskan di [docs/DRIVERS.md](docs/DRIVERS.md); jalankan semuanya dengan
+`./scripts/examples.sh`. Uji kompatibilitas yang lebih rinci ada di folder `clients/`.
+
+## Dokumentasi
+
+- [Instalasi Windows & Linux](docs/INSTALL.md) (binary, build dari source, service systemd, pemecahan masalah)
+- [Navicat, DBeaver, HeidiSQL, pgAdmin](docs/GUI.md)
+- [Contoh koneksi per bahasa](docs/DRIVERS.md)
 
 ## SQL yang didukung
 
@@ -231,6 +239,7 @@ di atas. Perbandingan ini adil untuk data yang muat di RAM.
 - `scripts/integration.sh` : jalankan server lalu uji lewat psql, mysql CLI, PHP (PDO pgsql,
   PDO mysql, mysqli), Node.js (pg, mysql2), cek password salah ditolak, hak akses GRANT,
   password tidak tersimpan polos di WAL, restart server dan pastikan data tetap utuh
+- `scripts/examples.sh` : jalankan semua contoh di `examples/` (PHP, Node.js, Go, Rust; PostgreSQL dan MySQL)
 - `.github/workflows/ci.yml` : build + test di Linux, Windows, macOS; uji integrasi;
   benchmark singkat lewat Go pgx dan Go MySQL; uji driver Rust tokio-postgres
 
