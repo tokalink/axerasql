@@ -473,6 +473,12 @@ pub enum Statement {
     },
     Checkpoint,
     Deallocate(Option<String>),
+    /// SAVEPOINT nama
+    Savepoint(String),
+    /// RELEASE [SAVEPOINT] nama
+    ReleaseSavepoint(String),
+    /// ROLLBACK TO [SAVEPOINT] nama
+    RollbackTo(String),
     CreateUser {
         name: String,
         /// Password teks biasa, atau verifier "SCRAM-SHA-256$..." (dari WAL).

@@ -345,6 +345,9 @@ impl Session {
                         if r.is_err() && self.in_txn {
                             self.txn_failed = true;
                         }
+                        if r.is_ok() && matches!(s, Statement::RollbackTo(_)) {
+                            self.txn_failed = false;
+                        }
                         return r;
                     }
                 }

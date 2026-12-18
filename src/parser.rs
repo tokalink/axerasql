@@ -197,6 +197,17 @@ impl Parser {
                 self.skip_rest();
                 Ok(Statement::Begin)
             }
+            "savepoint" => {
+                self.pos += 1;
+                let n = self.parse_ident()?;
+                Ok(Statement::Savepoint(n))
+            }
+            "release" => {
+                self.pos += 1;
+                self.eat_kw("savepoint");
+                let n = self.parse_ident()?;
+                Ok(Statement::ReleaseSavepoint(n))
+            }
             "commit" | "end" => {
                 self.pos += 1;
                 self.skip_rest();
@@ -206,8 +217,10 @@ impl Parser {
                 self.pos += 1;
                 self.eat_kw("work");
                 self.eat_kw("transaction");
-                if self.is_kw("to") {
-                    return Err("ROLLBACK TO SAVEPOINT belum didukung".into());
+                if self.eat_kw("to") {
+                    self.eat_kw("savepoint");
+                    let n = self.parse_ident()?;
+                    return Ok(Statement::RollbackTo(n));
                 }
                 self.skip_rest();
                 Ok(Statement::Rollback)

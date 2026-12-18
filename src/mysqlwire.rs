@@ -715,7 +715,10 @@ impl MyConn {
             self.found_rows = r.rows.len() as i64;
             return Ok(Outcome { result: r, affected: 0, insert_id: 0 });
         }
-        let txn_ctl = matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback);
+        let txn_ctl = matches!(
+            stmt,
+            Statement::Begin | Statement::Commit | Statement::Rollback | Statement::RollbackTo(_) | Statement::ReleaseSavepoint(_)
+        );
         if !txn_ctl && !self.autocommit && !self.sess.in_txn {
             self.sess.run_stmt(&Statement::Begin)?;
         }
@@ -792,7 +795,6 @@ impl MyConn {
                 let t = last_part(&toks, 1).unwrap_or_default();
                 Ok(Some(self.show_columns(&t, false, None)?))
             }
-            "savepoint" | "release" => Err(DbError::new("0A000", "SAVEPOINT belum didukung")),
             "lock" | "unlock" | "flush" | "analyze" | "optimize" | "check" | "repair" | "do" | "handler" => {
                 if first == "analyze" || first == "optimize" || first == "check" || first == "repair" {
                     let t = last_part(&toks, 2).unwrap_or_default();
@@ -1349,7 +1351,7 @@ impl MyConn {
         };
         let is_dialect = matches!(
             first.as_str(),
-            "use" | "set" | "show" | "describe" | "desc" | "lock" | "unlock" | "flush" | "savepoint" | "release" | "kill" | "do"
+            "use" | "set" | "show" | "describe" | "desc" | "lock" | "unlock" | "flush" | "kill" | "do"
         ) || (first == "explain");
         if is_dialect {
             if toks.iter().any(|t| matches!(t, Token::Param(_))) {

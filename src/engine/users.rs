@@ -180,7 +180,10 @@ impl Database {
             | Statement::Show(_)
             | Statement::ShowTables
             | Statement::Catalog { .. }
-            | Statement::Deallocate(_) => Ok(()),
+            | Statement::Deallocate(_)
+            | Statement::Savepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::RollbackTo(_) => Ok(()),
             _ => Err(denied("perintah ini hanya untuk superuser".into())),
         }
     }

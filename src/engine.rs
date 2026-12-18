@@ -400,6 +400,28 @@ impl Table {
         self.rows[slot] = before;
     }
 
+    /// Kembalikan isi slot milik transaksi ke versi `image` (ROLLBACK TO SAVEPOINT).
+    /// Slot tetap tercatat dirty dengan versi awal transaksi yang sama.
+    fn restore_image(&mut self, slot: usize, image: Option<Vec<Value>>) {
+        let before = self.dirty.get(&slot).and_then(|(_, b)| b.clone());
+        let cur = self.rows[slot].take();
+        if let Some(c) = &cur {
+            self.remove_keys_not_in(slot, c, before.as_deref());
+        }
+        match (&cur, &image) {
+            (Some(_), None) => self.live -= 1,
+            (None, Some(_)) => self.live += 1,
+            _ => {}
+        }
+        if let Some(b) = &before {
+            self.index_add(slot, b);
+        }
+        if let Some(im) = &image {
+            self.index_add(slot, im);
+        }
+        self.rows[slot] = image;
+    }
+
     /// Buang slot kosong bekas DELETE lalu bangun ulang index.
     fn maybe_compact(&mut self) {
         if !self.dirty.is_empty() || self.dead < 4096 || self.dead < self.live {
@@ -687,6 +709,19 @@ struct Txn {
     ddl_undo: Vec<Undo>,
     ddl_log: Vec<String>,
     failed: bool,
+    /// SAVEPOINT aktif (urut dari yang terlama).
+    savepoints: Vec<SavepointMark>,
+    /// Isi baris sebelum diubah, dicatat hanya selama ada savepoint:
+    /// (id tabel, slot, versi sebelum perubahan).
+    sp_log: Vec<(u64, usize, Option<Vec<Value>>)>,
+}
+
+struct SavepointMark {
+    name: String,
+    touched: usize,
+    ddl_undo: usize,
+    ddl_log: usize,
+    sp_log: usize,
 }
 
 pub struct Database {
@@ -704,6 +739,14 @@ pub struct Database {
 }
 
 const NO_COLUMNS: &[Column] = &[];
+
+fn no_txn() -> DbError {
+    DbError::new("25P01", "SAVEPOINT hanya bisa dipakai di dalam transaksi (BEGIN)")
+}
+
+fn no_sp(name: &str) -> DbError {
+    DbError::new("3B001", format!("savepoint \"{}\" tidak ada", name))
+}
 
 impl Default for Database {
     fn default() -> Self {
@@ -898,7 +941,80 @@ impl Database {
         let Some(t) = self.txns.remove(&tx) else {
             return QueryResult::command("ROLLBACK");
         };
-        for u in t.ddl_undo.into_iter().rev() {
+        self.apply_undo(t.ddl_undo);
+        let mut cur: Option<(u64, String)> = None;
+        for (tid, slot) in t.touched.iter().rev() {
+            if cur.as_ref().map_or(true, |c| c.0 != *tid) {
+                cur = self.table_name_by_id(*tid).map(|n| (*tid, n));
+            }
+            if let Some(tb) = cur.as_ref().and_then(|(_, n)| self.tables.get_mut(n)) {
+                tb.rollback_slot(*slot);
+            }
+        }
+        QueryResult::command("ROLLBACK")
+    }
+
+    // ------------------------------ SAVEPOINT ------------------------------
+
+    fn savepoint(&mut self, tx: TxId, name: &str) -> Result<QueryResult, DbError> {
+        let t = self.txns.get_mut(&tx).ok_or_else(no_txn)?;
+        let mark = SavepointMark {
+            name: name.to_string(),
+            touched: t.touched.len(),
+            ddl_undo: t.ddl_undo.len(),
+            ddl_log: t.ddl_log.len(),
+            sp_log: t.sp_log.len(),
+        };
+        t.savepoints.push(mark);
+        Ok(QueryResult::command("SAVEPOINT"))
+    }
+
+    fn release_savepoint(&mut self, tx: TxId, name: &str) -> Result<QueryResult, DbError> {
+        let t = self.txns.get_mut(&tx).ok_or_else(no_txn)?;
+        let i = t.savepoints.iter().rposition(|s| s.name == name).ok_or_else(|| no_sp(name))?;
+        t.savepoints.truncate(i);
+        if t.savepoints.is_empty() {
+            t.sp_log.clear();
+        }
+        Ok(QueryResult::command("RELEASE"))
+    }
+
+    /// ROLLBACK TO SAVEPOINT: batalkan perubahan sesudah savepoint, transaksi tetap berjalan.
+    fn rollback_to(&mut self, tx: TxId, name: &str) -> Result<QueryResult, DbError> {
+        let t = self.txns.get_mut(&tx).ok_or_else(no_txn)?;
+        let i = t.savepoints.iter().rposition(|s| s.name == name).ok_or_else(|| no_sp(name))?;
+        t.savepoints.truncate(i + 1);
+        let m = &t.savepoints[i];
+        let new_touched = t.touched.split_off(m.touched);
+        let log = t.sp_log.split_off(m.sp_log);
+        let undo = t.ddl_undo.split_off(m.ddl_undo);
+        t.ddl_log.truncate(m.ddl_log);
+        t.failed = false;
+        // DDL dibatalkan dulu agar tabel kembali ke bentuk saat savepoint
+        self.apply_undo(undo);
+        let fresh: HashSet<(u64, usize)> = new_touched.iter().copied().collect();
+        for (tid, slot, image) in log.into_iter().rev() {
+            if fresh.contains(&(tid, slot)) {
+                continue;
+            }
+            if let Some(n) = self.table_name_by_id(tid) {
+                if let Some(tb) = self.tables.get_mut(&n) {
+                    tb.restore_image(slot, image);
+                }
+            }
+        }
+        for (tid, slot) in new_touched.into_iter().rev() {
+            if let Some(n) = self.table_name_by_id(tid) {
+                if let Some(tb) = self.tables.get_mut(&n) {
+                    tb.rollback_slot(slot);
+                }
+            }
+        }
+        Ok(QueryResult::command("ROLLBACK"))
+    }
+
+    fn apply_undo(&mut self, undo: Vec<Undo>) {
+        for u in undo.into_iter().rev() {
             match u {
                 Undo::CreateTable(id, name) => {
                     if self.tables.get(&name).map(|x| x.id) == Some(id) {
@@ -928,16 +1044,6 @@ impl Database {
                 }
             }
         }
-        let mut cur: Option<(u64, String)> = None;
-        for (tid, slot) in t.touched.iter().rev() {
-            if cur.as_ref().map_or(true, |c| c.0 != *tid) {
-                cur = self.table_name_by_id(*tid).map(|n| (*tid, n));
-            }
-            if let Some(tb) = cur.as_ref().and_then(|(_, n)| self.tables.get_mut(n)) {
-                tb.rollback_slot(*slot);
-            }
-        }
-        QueryResult::command("ROLLBACK")
     }
 
     fn log_ddl(&mut self, tx: TxId, stmt: &Statement, undo: Undo) {
@@ -965,6 +1071,14 @@ impl Database {
             Statement::Begin => return Ok(self.begin(tx)),
             Statement::Commit => return self.commit(tx),
             Statement::Rollback => return Ok(self.rollback(tx)),
+            Statement::RollbackTo(n) => return self.rollback_to(tx, n),
+            Statement::Savepoint(n) => {
+                if self.transaction_failed(tx) {
+                    return Err(DbError::new("25P02", "transaksi sudah gagal, perintah diabaikan sampai ROLLBACK"));
+                }
+                return self.savepoint(tx, n);
+            }
+            Statement::ReleaseSavepoint(n) => return self.release_savepoint(tx, n),
             Statement::Checkpoint => {
                 if !self.txns.is_empty() {
                     return Err(DbError::new(
@@ -1407,6 +1521,9 @@ impl Database {
         }
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for &s in &slots {
+            if !txn.savepoints.is_empty() {
+                txn.sp_log.push((t.id, s, t.rows[s].clone()));
+            }
             if t.tx_delete(tx, s) {
                 txn.touched.push((t.id, s));
             }
@@ -1577,6 +1694,9 @@ impl Database {
         }
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for (slot, new) in upserts {
+            if !txn.savepoints.is_empty() {
+                txn.sp_log.push((t.id, slot, t.rows[slot].clone()));
+            }
             if t.tx_update(tx, slot, new) {
                 txn.touched.push((t.id, slot));
             }
@@ -1696,6 +1816,9 @@ impl Database {
         }
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for (slot, new) in changes {
+            if !txn.savepoints.is_empty() {
+                txn.sp_log.push((t.id, slot, t.rows[slot].clone()));
+            }
             if t.tx_update(tx, slot, new) {
                 txn.touched.push((t.id, slot));
             }
@@ -2421,6 +2544,41 @@ mod tests {
         db.run_sql("INSERT IGNORE INTO stok VALUES ('A', 7, 'z'), ('C', 7, 'ceri')").unwrap();
         assert_eq!(qt(&mut db, "SELECT kode FROM stok ORDER BY kode"), vec![vec!["A"], vec!["C"]]);
         assert_eq!(qt(&mut db, "INSERT INTO stok VALUES ('C', 1, 'ceri') ON CONFLICT (kode) DO UPDATE SET qty = excluded.qty RETURNING qty"), vec![vec!["1"]]);
+    }
+
+    #[test]
+    fn savepoints() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE a (id INT PRIMARY KEY, v INT UNIQUE)").unwrap();
+        db.run_sql("INSERT INTO a VALUES (1, 10), (2, 20)").unwrap();
+        let tx = 77;
+        let ex = |db: &mut Database, sql: &str| {
+            for s in parse_sql(sql).unwrap() {
+                db.execute(&s, tx).unwrap();
+            }
+        };
+        ex(&mut db, "BEGIN");
+        ex(&mut db, "UPDATE a SET v = 11 WHERE id = 1");
+        ex(&mut db, "SAVEPOINT s1");
+        ex(&mut db, "UPDATE a SET v = 12 WHERE id = 1");
+        ex(&mut db, "DELETE FROM a WHERE id = 2");
+        ex(&mut db, "INSERT INTO a VALUES (3, 30)");
+        ex(&mut db, "SAVEPOINT s2");
+        ex(&mut db, "INSERT INTO a VALUES (4, 40)");
+        ex(&mut db, "ROLLBACK TO SAVEPOINT s1");
+        let r = db.execute(&parse_sql("SELECT id, v FROM a ORDER BY id").unwrap()[0], tx).unwrap();
+        let got: Vec<String> = r.rows.iter().map(|r| format!("{}:{}", r[0], r[1])).collect();
+        assert_eq!(got, vec!["1:11", "2:20"]);
+        // index & UNIQUE tetap benar setelah rollback parsial
+        ex(&mut db, "INSERT INTO a VALUES (5, 12)");
+        assert!(db.execute(&parse_sql("INSERT INTO a VALUES (6, 20)").unwrap()[0], tx).is_err());
+        ex(&mut db, "ROLLBACK TO s1");
+        ex(&mut db, "RELEASE SAVEPOINT s1");
+        ex(&mut db, "COMMIT");
+        assert_eq!(qt(&mut db, "SELECT id, v FROM a ORDER BY id"), vec![vec!["1", "11"], vec!["2", "20"]]);
+        assert_eq!(qt(&mut db, "SELECT id FROM a WHERE v = 12"), Vec::<Vec<&str>>::new());
+        assert_eq!(qt(&mut db, "SELECT id FROM a WHERE v = 11"), vec![vec!["1"]]);
+        assert!(db.run_sql("SAVEPOINT x").is_err());
     }
 
     #[test]
