@@ -4,12 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PORT=${PORT:-55433}
+MYPORT=${MYPORT:-53306}
 DATA=$(mktemp -d)
 BIN=target/release/axerasql
 cargo build --release
 
 export AXERA_USER=app AXERA_PASSWORD=rahasia-uji-123 PGPASSWORD=rahasia-uji-123
-start() { "$BIN" --data "$DATA" --port "$PORT" --user app --password "$AXERA_PASSWORD" > "$DATA/server.log" 2>&1 & PID=$!; for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return; sleep 0.1; done; cat "$DATA/server.log"; exit 1; }
+start() { "$BIN" --data "$DATA" --port "$PORT" --mysql-port "$MYPORT" --user app --password "$AXERA_PASSWORD" > "$DATA/server.log" 2>&1 & PID=$!; for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return; sleep 0.1; done; cat "$DATA/server.log"; exit 1; }
 stop() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
 trap 'stop; rm -rf "$DATA"' EXIT
 PSQL="psql -h 127.0.0.1 -p $PORT -U app -d app -v ON_ERROR_STOP=1 -Atq"
@@ -49,6 +50,17 @@ grep -q "PHP OK" "$DATA/php.out"
 
 echo "== Node.js (pg)"
 (cd clients/node && npm install --silent >/dev/null && sed "s/port: 5433/port: $PORT/" test.js > test_ci.js && node test_ci.js && rm test_ci.js)
+
+echo "== MySQL/MariaDB: klien mysql, PHP mysqli/PDO, Node mysql2"
+MYSQL="mysql -h 127.0.0.1 -P $MYPORT -u app -p$AXERA_PASSWORD app -N -B"
+test "$($MYSQL -e "SELECT sum(saldo) FROM akun")" = "6000"
+test "$($MYSQL -e "SELECT @@version_comment")" = "AxeraSQL"
+if mysql -h 127.0.0.1 -P $MYPORT -u app -psalah -e "SELECT 1" 2>/dev/null; then echo "password salah DITERIMA (mysql)"; exit 1; fi
+if mysql -h 127.0.0.1 -P $MYPORT -u kasir -pkasir-rahasia-1 app -e "DELETE FROM akun" 2>/dev/null; then echo "DELETE tanpa hak DITERIMA (mysql)"; exit 1; fi
+test "$(mysql -h 127.0.0.1 -P $MYPORT -u kasir -pkasir-rahasia-1 app -N -B -e "SELECT count(*) FROM akun")" = "3"
+AXERA_MYSQL_PORT=$MYPORT php clients/php/test_mysql.php | tee "$DATA/phpmy.out"
+grep -q "SEMUA UJI PHP MYSQL LULUS" "$DATA/phpmy.out"
+(cd clients/node && AXERA_MYSQL_PORT=$MYPORT node test_mysql.js)
 
 echo "== restart: data harus tetap ada"
 stop

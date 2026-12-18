@@ -195,6 +195,30 @@ impl Table {
         self.pk.is_some() || !self.indexes.is_empty()
     }
 
+    /// Index sekunder: (nama, kolom, unik).
+    pub fn index_info(&self) -> Vec<(String, String, bool)> {
+        self.indexes
+            .iter()
+            .map(|i| (i.name.clone(), self.columns[i.col].name.clone(), i.unique))
+            .collect()
+    }
+
+    /// Nilai AUTO_INCREMENT berikutnya.
+    pub fn next_serial(&self) -> i64 {
+        self.next_serial
+    }
+
+    /// CREATE TABLE lengkap (termasuk FOREIGN KEY dan CHECK) untuk SHOW CREATE TABLE.
+    pub fn ddl(&self) -> String {
+        Statement::CreateTable {
+            name: self.name.clone(),
+            columns: self.columns.iter().map(|c| c.to_def()).collect(),
+            checks: self.checks.clone(),
+            if_not_exists: false,
+        }
+        .to_string()
+    }
+
     fn col_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }

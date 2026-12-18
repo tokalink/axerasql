@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod engine;
 pub mod expr;
 pub mod lexer;
+pub mod mysqlwire;
 pub mod parser;
 pub mod pgwire;
 pub mod value;

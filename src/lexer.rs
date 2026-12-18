@@ -84,7 +84,39 @@ pub fn tokenize_dialect(src: &str, mysql: bool) -> Result<Vec<Token>, String> {
                 s.push(chars[i]);
                 i += 1;
             }
-            out.push(Token::QuotedIdent(s));
+            // MySQL: nama kolom/tabel tidak peka huruf besar-kecil
+            out.push(Token::QuotedIdent(if mysql { s.to_lowercase() } else { s }));
+            continue;
+        }
+        if c == '"' && mysql {
+            // MySQL (tanpa ANSI_QUOTES): "..." adalah string
+            let mut s = String::new();
+            let mut j = i + 1;
+            loop {
+                if j >= n {
+                    return Err("string tidak ditutup".into());
+                }
+                let ch = chars[j];
+                if ch == '\\' && j + 1 < n {
+                    let e = chars[j + 1];
+                    s.push(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', '0' => '\0', 'Z' => '\x1a', 'b' => '\x08', o => o });
+                    j += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    if j + 1 < n && chars[j + 1] == '"' {
+                        s.push('"');
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    break;
+                }
+                s.push(ch);
+                j += 1;
+            }
+            i = j;
+            out.push(Token::Str(s));
             continue;
         }
         if c == '@' {

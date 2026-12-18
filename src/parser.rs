@@ -204,6 +204,11 @@ impl Parser {
             }
             "rollback" | "abort" => {
                 self.pos += 1;
+                self.eat_kw("work");
+                self.eat_kw("transaction");
+                if self.is_kw("to") {
+                    return Err("ROLLBACK TO SAVEPOINT belum didukung".into());
+                }
                 self.skip_rest();
                 Ok(Statement::Rollback)
             }
@@ -1546,6 +1551,18 @@ impl Parser {
                 Ok(e)
             }
             Some(Token::QuotedIdent(s)) => self.finish_column(s),
+            Some(Token::Ident(s)) if s.starts_with('@') => {
+                // @@variabel_sistem / @variabel_user (MySQL)
+                if let Some(v) = s.strip_prefix("@@") {
+                    let v = v
+                        .trim_start_matches("session.")
+                        .trim_start_matches("global.")
+                        .trim_start_matches("local.");
+                    Ok(Expr::Function("__sysvar".into(), vec![Expr::Literal(Value::Text(v.into()))]))
+                } else {
+                    Ok(Expr::Function("__uservar".into(), vec![Expr::Literal(Value::Text(s[1..].into()))]))
+                }
+            }
             Some(Token::Ident(s)) => match s.as_str() {
                 "true" => Ok(Expr::Literal(Value::Bool(true))),
                 "false" => Ok(Expr::Literal(Value::Bool(false))),

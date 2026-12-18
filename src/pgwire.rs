@@ -156,10 +156,10 @@ impl Shared {
     fn write(&self) -> RwLockWriteGuard<'_, Database> {
         self.db.write().unwrap_or_else(|e| e.into_inner())
     }
-    fn read(&self) -> RwLockReadGuard<'_, Database> {
+    pub(crate) fn read(&self) -> RwLockReadGuard<'_, Database> {
         self.db.read().unwrap_or_else(|e| e.into_inner())
     }
-    fn new_tx(&self) -> TxId {
+    pub(crate) fn new_tx(&self) -> TxId {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
@@ -1269,7 +1269,7 @@ pub fn compat_parse(sql: &str) -> Result<Vec<Statement>, String> {
 }
 
 /// Ambil nama kolom output dari daftar SELECT secara longgar (alias atau nama terakhir).
-fn select_list_names(sql: &str) -> Vec<String> {
+pub(crate) fn select_list_names(sql: &str) -> Vec<String> {
     use crate::lexer::Token;
     let tokens = crate::catalog::lenient_tokens(sql);
     let start = match tokens

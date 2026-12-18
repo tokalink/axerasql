@@ -2,7 +2,7 @@ use axerasql::{pgwire, Database};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const HELP: &str = "AxeraSQL - database SQL dari nol (kompatibel protokol PostgreSQL)
+const HELP: &str = "AxeraSQL - database SQL dari nol (kompatibel protokol PostgreSQL & MySQL/MariaDB)
 
 Pemakaian:
   axerasql [opsi]            jalankan server
@@ -10,7 +10,9 @@ Pemakaian:
 
 Opsi server:
   --host <alamat>      default 127.0.0.1
-  --port <port>        default 5433
+  --port <port>        port protokol PostgreSQL (default 5433)
+  --mysql-port <port>  port protokol MySQL/MariaDB (default 3306)
+  --no-mysql           matikan protokol MySQL/MariaDB
   --data <folder>      folder data (default ./data)
   --memory             tanpa file (data hilang saat server mati)
   --fsync              fsync setiap commit (paling aman, lebih lambat)
@@ -41,6 +43,7 @@ fn main() {
     }
     let mut host = "127.0.0.1".to_string();
     let mut port = "5433".to_string();
+    let mut mysql_port: Option<String> = Some("3306".to_string());
     let mut data = PathBuf::from("./data");
     let mut memory = false;
     let mut fsync = false;
@@ -54,6 +57,8 @@ fn main() {
         match a.as_str() {
             "--host" => host = it.next().unwrap_or(host),
             "--port" => port = it.next().unwrap_or(port),
+            "--mysql-port" => mysql_port = it.next(),
+            "--no-mysql" => mysql_port = None,
             "--data" => data = it.next().map(PathBuf::from).unwrap_or(data),
             "--memory" => memory = true,
             "--fsync" => fsync = true,
@@ -144,6 +149,15 @@ fn main() {
     shared
         .log_queries
         .store(log_queries, std::sync::atomic::Ordering::Relaxed);
+    if let Some(mp) = mysql_port {
+        let addr = format!("{}:{}", host, mp);
+        let sh = shared.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = axerasql::mysqlwire::serve(&addr, sh) {
+                eprintln!("protokol MySQL tidak aktif ({}): {}. Pakai --mysql-port lain atau --no-mysql.", addr, e);
+            }
+        });
+    }
     if let Err(e) = pgwire::serve(&format!("{}:{}", host, port), shared) {
         eprintln!("server berhenti: {}", e);
         std::process::exit(1);

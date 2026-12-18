@@ -292,6 +292,8 @@ pub struct Credentials {
     pub stored_key: [u8; 32],
     pub server_key: [u8; 32],
     pub mysql_hash: [u8; 20],
+    /// SHA256(SHA256(pw)) untuk caching_sha2_password (MySQL 8+).
+    pub sha2_hash: Option<[u8; 32]>,
 }
 
 pub const SCRAM_ITERATIONS: u32 = 4096;
@@ -313,6 +315,7 @@ impl Credentials {
             stored_key,
             server_key,
             mysql_hash: sha1(&sha1(password.as_bytes())),
+            sha2_hash: Some(sha256(&sha256(password.as_bytes()))),
         }
     }
 
@@ -324,14 +327,19 @@ impl Credentials {
 
     /// Serialisasi: "SCRAM-SHA-256$iter:salt$stored:server$mysqlhex"
     pub fn encode(&self) -> String {
-        format!(
+        let mut s = format!(
             "SCRAM-SHA-256${}:{}${}:{}${}",
             self.iterations,
             b64_encode(&self.salt),
             b64_encode(&self.stored_key),
             b64_encode(&self.server_key),
             hex(&self.mysql_hash)
-        )
+        );
+        if let Some(h) = &self.sha2_hash {
+            s.push('$');
+            s.push_str(&hex(h));
+        }
+        s
     }
 
     pub fn decode(s: &str) -> Option<Credentials> {
@@ -349,12 +357,24 @@ impl Credentials {
         for i in 0..20 {
             mysql_hash[i] = u8::from_str_radix(&mh[i * 2..i * 2 + 2], 16).ok()?;
         }
+        let sha2_hash = match parts.next() {
+            Some(h) if h.len() == 64 => {
+                let mut out = [0u8; 32];
+                for i in 0..32 {
+                    out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()?;
+                }
+                Some(out)
+            }
+            Some(_) => return None,
+            None => None,
+        };
         Some(Credentials {
             iterations: it.parse().ok()?,
             salt: b64_decode(salt)?,
             stored_key: b64_decode(sk)?.try_into().ok()?,
             server_key: b64_decode(svk)?.try_into().ok()?,
             mysql_hash,
+            sha2_hash,
         })
     }
 
@@ -369,6 +389,20 @@ impl Credentials {
         let mask = sha1(&buf);
         let stage1: Vec<u8> = token.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
         ct_eq(&sha1(&stage1), &self.mysql_hash)
+    }
+
+    /// Verifikasi "fast auth" caching_sha2_password:
+    /// token = SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) + nonce).
+    pub fn check_caching_sha2(&self, nonce: &[u8], token: &[u8]) -> bool {
+        let Some(h2) = &self.sha2_hash else { return false };
+        if token.len() != 32 {
+            return false;
+        }
+        let mut buf = h2.to_vec();
+        buf.extend_from_slice(nonce);
+        let mask = sha256(&buf);
+        let stage1: Vec<u8> = token.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
+        ct_eq(&sha256(&stage1), h2)
     }
 }
 
@@ -414,5 +448,13 @@ mod tests {
         let token: Vec<u8> = s1.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
         assert!(c.check_mysql(scramble, &token));
         assert!(!c.check_mysql(scramble, &[0u8; 20]));
+        // simulasi klien caching_sha2_password
+        let d1 = sha256(b"rahasia");
+        let mut buf = sha256(&d1).to_vec();
+        buf.extend_from_slice(scramble);
+        let m = sha256(&buf);
+        let tok: Vec<u8> = d1.iter().zip(m.iter()).map(|(a, b)| a ^ b).collect();
+        assert!(c.check_caching_sha2(scramble, &tok));
+        assert!(!c.check_caching_sha2(scramble, &[1u8; 32]));
     }
 }

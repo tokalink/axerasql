@@ -992,6 +992,22 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
             "PostgreSQL 16.0 (AxeraSQL {})",
             env!("CARGO_PKG_VERSION")
         )),
+        // Fungsi gaya MySQL; nilai per-sesi diganti oleh lapisan protokol MySQL.
+        "database" | "schema" => Value::Text(crate::catalog::DB_NAME.into()),
+        "__sysvar" => match vals.first() {
+            Some(Value::Text(n)) => crate::mysqlwire::sysvar(n).unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "__uservar" => Value::Null,
+        "connection_id" | "last_insert_id" | "found_rows" | "row_count" => Value::Int(0),
+        "uuid" | "gen_random_uuid" => {
+            let mut b = crate::auth::random_bytes(16);
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            let h = crate::auth::hex(&b);
+            Value::Text(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+        }
+        "unix_timestamp" if vals.is_empty() => Value::Int(crate::datetime::now_micros() / 1_000_000),
         _ => {
             return Err(DbError::new(
                 "42883",
@@ -1050,7 +1066,12 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
                 "count" | "count_distinct" | "length" | "char_length" | "position" | "strpos" | "instr" | "locate"
                 | "year" | "month" | "day" | "hour" | "minute" | "second" | "quarter"
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "week" | "datediff"
-                | "pg_backend_pid" => DataType::Int,
+                | "pg_backend_pid" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
+                | "unix_timestamp" => DataType::Int,
+                "__sysvar" => match args.first() {
+                    Some(Expr::Literal(Value::Text(n))) if matches!(crate::mysqlwire::sysvar(n), Some(Value::Int(_))) => DataType::Int,
+                    _ => DataType::Text,
+                },
                 "string_agg" | "group_concat" => DataType::Text,
                 "bool_and" | "bool_or" | "every" | "__distinct_from" => DataType::Bool,
                 "avg" | "avg_distinct" => match first() {
