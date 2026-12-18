@@ -64,6 +64,8 @@ pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 pub(crate) enum Pred {
     Cmp(usize, BinOp, Value),
     IsNull(usize, bool),
+    /// kolom [NOT] IN (daftar konstanta panjang): pencarian hash
+    InSet(usize, HashSet<Key>, bool, bool),
     And(Vec<Pred>),
     Or(Vec<Pred>),
     Gen(Expr),
@@ -150,6 +152,25 @@ impl Pred {
                 }
                 _ => Pred::Gen(e.clone()),
             },
+            Expr::InList(x, list, neg) if list.len() > 8 && list.iter().all(|l| matches!(l, Expr::Literal(_))) => {
+                match &**x {
+                    Expr::ColumnIdx(c) => {
+                        let mut keys = HashSet::with_capacity(list.len());
+                        let mut has_null = false;
+                        for l in list {
+                            if let Expr::Literal(v) = l {
+                                if v.is_null() {
+                                    has_null = true;
+                                } else {
+                                    keys.insert(join_key(&prepare_literal(v, cols.get(*c))));
+                                }
+                            }
+                        }
+                        Pred::InSet(*c, keys, has_null, *neg)
+                    }
+                    _ => Pred::Gen(e.clone()),
+                }
+            }
             Expr::IsNull(x, neg) => match &**x {
                 Expr::ColumnIdx(c) => Pred::IsNull(*c, *neg),
                 _ => Pred::Gen(e.clone()),
@@ -167,6 +188,17 @@ impl Pred {
                 _ => false,
             },
             Pred::IsNull(c, neg) => row.get(*c).map_or(true, |v| v.is_null()) != *neg,
+            // NULL di kiri atau (tidak ketemu & ada NULL di daftar) = NULL -> baris dibuang
+            Pred::InSet(c, keys, has_null, neg) => match row.get(*c) {
+                Some(v) if !v.is_null() => {
+                    if keys.contains(&join_key(v)) {
+                        !*neg
+                    } else {
+                        !*has_null && *neg
+                    }
+                }
+                _ => false,
+            },
             Pred::And(ps) => {
                 for p in ps {
                     if !p.test(row)? {

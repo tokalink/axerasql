@@ -74,6 +74,20 @@ pub(crate) fn resolve_column(cols: &[Column], name: &str) -> Result<usize, DbErr
     }
 }
 
+/// Kunci untuk mencocokkan nilai antar tipe (1 = 1.0 = 1.00).
+pub(crate) fn join_key(v: &Value) -> Key {
+    match v {
+        Value::Int(i) => Key::Dec(*i as i128, 0),
+        Value::Decimal(d) => {
+            let n = d.normalize();
+            Key::Dec(n.m, n.s)
+        }
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 1e18 => Key::Dec(*f as i128, 0),
+        Value::Date(d) => Key::Ts(*d as i64 * crate::datetime::MICROS_PER_DAY),
+        v => v.key(),
+    }
+}
+
 /// Nama tampilan kolom (tanpa kualifikasi tabel).
 pub(crate) fn plain_name(n: &str) -> &str {
     n.rsplit_once('.').map(|(_, c)| c).unwrap_or(n)
@@ -545,6 +559,19 @@ pub fn eval_cow<'a>(e: &'a Expr, row: &'a [Value]) -> Result<Cow<'a, Value>, DbE
                 }
             }
             if saw_null {
+                Value::Null
+            } else {
+                Value::Bool(*neg)
+            }
+        }
+        Expr::InSet(x, set, neg) => {
+            let v = eval_cow(x, row)?;
+            if v.is_null() {
+                return Ok(Cow::Owned(if set.exists { Value::Bool(*neg) } else { Value::Null }));
+            }
+            if set.keys.contains(&join_key(&v)) {
+                Value::Bool(!neg)
+            } else if set.has_null && !set.exists {
                 Value::Null
             } else {
                 Value::Bool(*neg)
@@ -1047,7 +1074,7 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
             }
         },
         Expr::Neg(x) => expr_type(x, cols),
-        Expr::Not(_) | Expr::IsNull(..) | Expr::InList(..) | Expr::Like(..) => DataType::Bool,
+        Expr::Not(_) | Expr::IsNull(..) | Expr::InList(..) | Expr::InSet(..) | Expr::Like(..) => DataType::Bool,
         Expr::CountStar => DataType::Int,
         Expr::Cast(_, t) => *t,
         Expr::Case(_, whens, els) => {

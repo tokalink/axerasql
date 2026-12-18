@@ -19,6 +19,9 @@ fn main() {
     let t = Instant::now();
     db.run_sql("CREATE INDEX trx_akun ON trx (akun)").unwrap();
     println!("{:>10.1?}  CREATE INDEX", t.elapsed());
+    db.run_sql("CREATE TABLE ref_akun (id BIGINT PRIMARY KEY, aktif BOOLEAN)").unwrap();
+    let v: Vec<String> = (0..10000).map(|k| format!("({},{})", k, k % 2 == 0)).collect();
+    db.run_sql(&format!("INSERT INTO ref_akun VALUES {}", v.join(","))).unwrap();
     let qs = [
         "SELECT id, akun, kategori, nominal FROM trx WHERE id = 777777",
         "SELECT count(*) FROM trx",
@@ -34,15 +37,17 @@ fn main() {
         "SELECT kategori, sum(nominal) FROM trx WHERE akun < 1000 GROUP BY kategori",
         "SELECT id, nominal FROM trx ORDER BY nominal DESC, id LIMIT 10",
         "SELECT id, SUM(jumlah) OVER (PARTITION BY akun ORDER BY id) FROM trx WHERE akun < 20",
+        "SELECT count(*) FROM trx t WHERE EXISTS (SELECT 1 FROM ref_akun r WHERE r.id = t.akun AND r.aktif)",
+        "SELECT r.id, (SELECT sum(jumlah) FROM trx WHERE akun = r.id) FROM ref_akun r WHERE r.id < 100",
     ];
     for q in qs {
         let mut ds = vec![];
-        for _ in 0..21 {
+        for _ in 0..5 {
             let t = Instant::now();
             db.run_sql(q).unwrap();
             ds.push(t.elapsed());
         }
         ds.sort();
-        println!("{:>10.1?}  {}", ds[10], q);
+        println!("{:>10.1?}  {}", ds[2], q);
     }
 }

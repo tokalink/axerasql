@@ -25,6 +25,7 @@ use std::sync::Arc;
 mod ddl;
 mod fast;
 mod query;
+use query::{passes_ref, DmlExtra};
 mod users;
 pub use users::User;
 
@@ -1448,28 +1449,28 @@ impl Database {
             } => {
                 let mut assignments: Cow<Vec<(String, Expr)>> = Cow::Borrowed(assignments);
                 let mut filter: Cow<Option<Expr>> = Cow::Borrowed(filter);
-                if assignments.iter().any(|(_, e)| e.has_subquery()) {
-                    for (_, e) in assignments.to_mut().iter_mut() {
-                        self.resolve_subqueries(e, tx, &Default::default(), false)?;
-                    }
-                }
-                if filter.as_ref().as_ref().map_or(false, |f| f.has_subquery()) {
-                    if let Some(f) = filter.to_mut() {
-                        self.resolve_subqueries(f, tx, &Default::default(), false)?;
-                    }
+                let mut extra = None;
+                let has_sq = assignments.iter().any(|(_, e)| e.has_subquery())
+                    || filter.as_ref().as_ref().map_or(false, |f| f.has_subquery());
+                if has_sq {
+                    let (a, f) = (assignments.to_mut(), filter.to_mut());
+                    let mut exprs: Vec<&mut Expr> = a.iter_mut().map(|(_, e)| e).collect();
+                    exprs.extend(f.iter_mut());
+                    extra = self.prepare_dml_subqueries(tx, table, exprs)?;
                 }
                 self.with_table(table, |db, t| {
-                    db.exec_update(tx, t, &assignments, filter.as_ref().as_ref(), returning)
+                    db.exec_update(tx, t, &assignments, filter.as_ref().as_ref(), returning, extra.as_ref())
                 })
             }
             Statement::Delete { table, filter, returning } => {
                 let mut filter: Cow<Option<Expr>> = Cow::Borrowed(filter);
+                let mut extra = None;
                 if filter.as_ref().as_ref().map_or(false, |f| f.has_subquery()) {
-                    if let Some(f) = filter.to_mut() {
-                        self.resolve_subqueries(f, tx, &Default::default(), false)?;
-                    }
+                    extra = self.prepare_dml_subqueries(tx, table, filter.to_mut().iter_mut().collect())?;
                 }
-                self.with_table(table, |db, t| db.exec_delete(tx, t, filter.as_ref().as_ref(), returning))
+                self.with_table(table, |db, t| {
+                    db.exec_delete(tx, t, filter.as_ref().as_ref(), returning, extra.as_ref())
+                })
             }
             other => Err(DbError::new(
                 "0A000",
@@ -1660,9 +1661,27 @@ impl Database {
         t: &mut Table,
         filter: Option<&Expr>,
         returning: &[SelectItem],
+        extra: Option<&DmlExtra>,
     ) -> Result<QueryResult, DbError> {
-        let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
         let mut slots = Vec::new();
+        if let Some(ex) = extra {
+            // subquery berkorelasi: nilai __sqN per slot sudah dihitung
+            let cols = ex.columns(&t.columns);
+            let filter = filter.map(|f| bind(f, &cols)).transpose()?;
+            for (s, vals) in &ex.values {
+                let Some(row) = t.visible(*s, tx) else { continue };
+                let full: Vec<Value> = row.iter().cloned().chain(vals.iter().cloned()).collect();
+                if passes_ref(filter.as_ref(), &full)? {
+                    if let Some(o) = t.conflict(*s, tx) {
+                        return Err(DbError::wait(o));
+                    }
+                    slots.push(*s);
+                }
+            }
+            slots.sort_unstable();
+            return self.apply_delete(tx, t, slots, returning);
+        }
+        let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
         t.for_each_match(tx, filter.as_ref(), |s, _| {
             if let Some(o) = t.conflict(s, tx) {
                 return Err(DbError::wait(o));
@@ -1901,7 +1920,17 @@ impl Database {
         assignments: &[(String, Expr)],
         filter: Option<&Expr>,
         returning: &[SelectItem],
+        extra: Option<&DmlExtra>,
     ) -> Result<QueryResult, DbError> {
+        let ext_cols;
+        let bcols: &[Column] = match extra {
+            Some(ex) => {
+                ext_cols = ex.columns(&t.columns);
+                &ext_cols
+            }
+            None => &t.columns,
+        };
+        let ncols = t.columns.len();
         let mut assigns = Vec::new();
         for (c, e) in assignments {
             let ci = t
@@ -1910,21 +1939,21 @@ impl Database {
             let e = if ddl::is_default_marker(e) {
                 Expr::Literal(ddl::default_value(&t.columns[ci])?)
             } else {
-                bind(e, &t.columns)?
+                bind(e, bcols)?
             };
             assigns.push((ci, e));
         }
-        let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
+        let filter = filter.map(|f| bind(f, bcols)).transpose()?;
         let checks = t.bound_checks()?;
         let mut changes: Vec<(usize, Vec<Value>)> = Vec::new();
         {
             let tr: &Table = t;
             let cols = &tr.columns;
-            tr.for_each_match(tx, filter.as_ref(), |slot, row| {
+            let mut handle = |slot: usize, row: &[Value]| -> Result<bool, DbError> {
                 if let Some(o) = tr.conflict(slot, tx) {
                     return Err(DbError::wait(o));
                 }
-                let mut new = row.to_vec();
+                let mut new = row[..ncols].to_vec();
                 for (ci, e) in &assigns {
                     let v = eval(e, row)?;
                     let v = coerce(v, cols[*ci].dtype)
@@ -1940,7 +1969,20 @@ impl Database {
                 Table::verify_checks(&checks, &new)?;
                 changes.push((slot, new));
                 Ok(true)
-            })?;
+            };
+            match extra {
+                Some(ex) => {
+                    for (s, vals) in &ex.values {
+                        let Some(row) = tr.visible(*s, tx) else { continue };
+                        let full: Vec<Value> = row.iter().cloned().chain(vals.iter().cloned()).collect();
+                        if passes_ref(filter.as_ref(), &full)? {
+                            handle(*s, &full)?;
+                        }
+                    }
+                    changes.sort_unstable_by_key(|(s, _)| *s);
+                }
+                None => tr.for_each_match(tx, filter.as_ref(), handle)?,
+            }
         }
         let changed: Vec<usize> = assigns.iter().map(|(c, _)| *c).collect();
         self.apply_update(tx, t, changes, &changed, returning, false)
@@ -2296,7 +2338,7 @@ impl Database {
                     {
                         Ok(plan.outputs[*n as usize - 1].1.clone())
                     }
-                    Expr::Column(name) if cols.iter().all(|c| c.name != *name) => plan
+                    Expr::Column(name) if resolve_column(cols, name).is_err() => plan
                         .outputs
                         .iter()
                         .find(|(n, _)| n == name)
@@ -3287,5 +3329,75 @@ mod tests {
         db.run_sql("DELETE FROM nasabah WHERE id = 22").unwrap();
         assert_eq!(qt(&mut db, "SELECT count(*) FROM mutasi"), vec![vec!["0"]]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correlated_subqueries() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE akun (id INT PRIMARY KEY, nama TEXT, cabang INT, saldo DECIMAL(18,2))").unwrap();
+        db.run_sql("CREATE TABLE mutasi (id INT PRIMARY KEY, akun_id INT, jml DECIMAL(18,2))").unwrap();
+        db.run_sql("INSERT INTO akun VALUES (1,'kas',1,0),(2,'bank',1,0),(3,'piutang',2,0),(4,'kosong',2,0)").unwrap();
+        db.run_sql("INSERT INTO mutasi VALUES (1,1,100),(2,1,50),(3,2,1000),(4,3,-20),(5,NULL,7)").unwrap();
+        let cases: &[(&str, Vec<Vec<&str>>)] = &[
+            ("SELECT a.nama, (SELECT sum(m.jml) FROM mutasi m WHERE m.akun_id = a.id) FROM akun a ORDER BY a.id",
+             vec![vec!["kas", "150.00"], vec!["bank", "1000.00"], vec!["piutang", "-20.00"], vec!["kosong", "NULL"]]),
+            ("SELECT nama FROM akun a WHERE EXISTS (SELECT 1 FROM mutasi m WHERE m.akun_id = a.id) ORDER BY nama",
+             vec![vec!["bank"], vec!["kas"], vec!["piutang"]]),
+            ("SELECT nama FROM akun a WHERE NOT EXISTS (SELECT 1 FROM mutasi WHERE akun_id = a.id)", vec![vec!["kosong"]]),
+            ("SELECT nama FROM akun WHERE id IN (SELECT akun_id FROM mutasi WHERE jml > 60 AND akun_id = akun.id) ORDER BY id",
+             vec![vec!["kas"], vec!["bank"]]),
+            ("SELECT m.id FROM mutasi m WHERE m.jml > (SELECT avg(m2.jml) FROM mutasi m2 WHERE m2.akun_id = m.akun_id)", vec![vec!["1"]]),
+            ("SELECT a.cabang, count(*), sum((SELECT count(*) FROM mutasi WHERE akun_id = a.id)) FROM akun a GROUP BY a.cabang ORDER BY 1",
+             vec![vec!["1", "2", "3"], vec!["2", "2", "1"]]),
+            ("SELECT a.nama, k.nama FROM akun a JOIN akun k ON k.cabang = a.cabang AND k.id <> a.id WHERE EXISTS (SELECT 1 FROM mutasi WHERE akun_id = k.id) ORDER BY 1, 2",
+             vec![vec!["bank", "kas"], vec!["kas", "bank"], vec!["kosong", "piutang"]]),
+            // kualifikasi tabel luar tidak boleh terikat diam-diam ke tabel dalam
+            ("SELECT count(*) FROM mutasi m WHERE m.id = 1", vec![vec!["1"]]),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(&qt(&mut db, sql), want, "{sql}");
+        }
+        assert_eq!(db.run_sql("SELECT nama FROM akun a WHERE EXISTS (SELECT 1 FROM mutasi m WHERE m.akun_id = a.idx)").unwrap_err().code, "42703");
+        assert_eq!(db.run_sql("SELECT x.id FROM mutasi m").unwrap_err().code, "42703");
+        // UPDATE / DELETE dengan subquery berkorelasi
+        db.run_sql("UPDATE akun SET saldo = COALESCE((SELECT sum(jml) FROM mutasi WHERE mutasi.akun_id = akun.id), 0)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT saldo FROM akun ORDER BY id"), vec![vec!["150.00"], vec!["1000.00"], vec!["-20.00"], vec!["0.00"]]);
+        db.run_sql("DELETE FROM akun WHERE NOT EXISTS (SELECT 1 FROM mutasi WHERE akun_id = akun.id)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM akun"), vec![vec!["3"]]);
+        db.run_sql("DELETE FROM mutasi WHERE jml < (SELECT avg(jml) FROM mutasi)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM mutasi"), vec![vec!["1"]]);
+    }
+
+    #[test]
+    fn correlated_decorrelated_matches() {
+        // cukup banyak baris luar agar jalur dekorelasi (hash) yang dipakai
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE a (id INT PRIMARY KEY, k INT, g INT)").unwrap();
+        db.run_sql("CREATE TABLE b (id INT PRIMARY KEY, k DECIMAL(10,0), v DECIMAL(12,2), ok BOOLEAN)").unwrap();
+        let va: Vec<String> = (0..5000).map(|i| format!("({i},{},{})", if i % 97 == 0 { "NULL".into() } else { (i % 1500).to_string() }, i % 7)).collect();
+        db.run_sql(&format!("INSERT INTO a VALUES {}", va.join(","))).unwrap();
+        let vb: Vec<String> = (0..4000).map(|i| format!("({i},{},{}.25,{})", if i % 50 == 0 { "NULL".into() } else { (i % 1200).to_string() }, i % 30, i % 3 != 0)).collect();
+        db.run_sql(&format!("INSERT INTO b VALUES {}", vb.join(","))).unwrap();
+        let pairs = [
+            ("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.ok)",
+             "SELECT count(*) FROM a WHERE a.id IN (SELECT DISTINCT a2.id FROM a a2 JOIN b ON b.k = a2.k WHERE b.ok)"),
+            ("SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k)",
+             "SELECT count(*) FROM a LEFT JOIN b ON b.k = a.k WHERE b.id IS NULL"),
+            ("SELECT g, sum((SELECT sum(v) FROM b WHERE b.k = a.k)) FROM a GROUP BY g ORDER BY g",
+             "SELECT a.g, sum(b.v) FROM a JOIN b ON b.k = a.k GROUP BY a.g ORDER BY a.g"),
+            ("SELECT sum((SELECT count(*) FROM b WHERE b.k = a.k)) FROM a",
+             "SELECT count(*) FROM a JOIN b ON b.k = a.k"),
+        ];
+        for (x, y) in pairs {
+            assert_eq!(qt(&mut db, x), qt(&mut db, y), "{x}");
+        }
+        db.run_sql("DELETE FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM a LEFT JOIN b ON b.k = a.k WHERE b.id IS NULL"), vec![vec!["0"]]);
+        // IN (subquery) besar memakai himpunan hash
+        assert_eq!(
+            qt(&mut db, "SELECT count(*) FROM a WHERE k IN (SELECT k FROM b)"),
+            qt(&mut db, "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)")
+        );
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM a WHERE k NOT IN (SELECT k FROM b)"), vec![vec!["0"]]);
     }
 }

@@ -83,6 +83,18 @@ pub enum Expr {
     InSubquery(Box<Expr>, Box<Select>, bool),
     /// [NOT] EXISTS (SELECT ...)
     Exists(Box<Select>, bool),
+    /// Keanggotaan himpunan hash hasil subquery (dibentuk executor, tidak pernah disimpan).
+    InSet(Box<Expr>, std::sync::Arc<KeySet>, bool),
+}
+
+/// Himpunan kunci untuk `Expr::InSet`.
+#[derive(Debug, PartialEq)]
+pub struct KeySet {
+    pub keys: std::collections::HashSet<crate::value::Key>,
+    /// subquery menghasilkan NULL (semantik IN: hasil NULL bila tidak ketemu)
+    pub has_null: bool,
+    /// semantik EXISTS: NULL di kiri = tidak ada pasangan (false), bukan NULL
+    pub exists: bool,
 }
 
 impl Expr {
@@ -94,7 +106,7 @@ impl Expr {
                 l.visit(f);
                 r.visit(f);
             }
-            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) => e.visit(f),
+            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) | Expr::InSet(e, _, _) => e.visit(f),
             Expr::InList(e, list, _) => {
                 e.visit(f);
                 for x in list {
@@ -140,7 +152,7 @@ impl Expr {
                 l.rewrite(f);
                 r.rewrite(f);
             }
-            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) => e.rewrite(f),
+            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) | Expr::InSet(e, _, _) => e.rewrite(f),
             Expr::InList(e, list, _) => {
                 e.rewrite(f);
                 for x in list {
@@ -770,6 +782,9 @@ impl fmt::Display for Expr {
             }
             Expr::Like(l, r, neg) => {
                 write!(f, "({} {}LIKE {})", l, if *neg { "NOT " } else { "" }, r)
+            }
+            Expr::InSet(e, s, neg) => {
+                write!(f, "({} {}IN (/* {} nilai */))", e, if *neg { "NOT " } else { "" }, s.keys.len())
             }
             Expr::Function(name, args) if name == "__window" => fmt_window(f, args),
             Expr::Function(name, args) if name == "__sysvar" || name == "__uservar" => {
