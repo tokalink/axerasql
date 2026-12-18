@@ -40,20 +40,60 @@ pub(crate) fn column_vs_literal(e: &Expr) -> Option<(usize, BinOp, &Value)> {
 // Evaluasi ekspresi
 // ---------------------------------------------------------------------------
 
+/// Cari posisi kolom. Mendukung nama berkualifikasi ("t.kolom") untuk hasil JOIN
+/// (kolom bernama "alias.kolom") maupun tabel tunggal (kualifikasi diabaikan).
+pub(crate) fn resolve_column(cols: &[Column], name: &str) -> Result<usize, DbError> {
+    if let Some(i) = cols.iter().position(|c| c.name == name) {
+        return Ok(i);
+    }
+    let missing = || DbError::new("42703", format!("kolom \"{}\" tidak ada", name));
+    match name.rsplit_once('.') {
+        Some((q, plain)) => {
+            // sumber "q" ada tetapi kolomnya tidak
+            let prefix = format!("{}.", q);
+            if cols.iter().any(|c| c.name.starts_with(&prefix)) {
+                return Err(missing());
+            }
+            // tabel tunggal: kualifikasi nama tabel/alias diabaikan
+            cols.iter()
+                .position(|c| c.name == plain && !c.name.contains('.'))
+                .ok_or_else(missing)
+        }
+        None => {
+            let suffix = format!(".{}", name);
+            let mut found = cols.iter().enumerate().filter(|(_, c)| c.name.ends_with(&suffix));
+            match (found.next(), found.next()) {
+                (Some((i, _)), None) => Ok(i),
+                (Some(_), Some(_)) => Err(DbError::new(
+                    "42702",
+                    format!("nama kolom \"{}\" ambigu; tulis dengan nama tabel, mis. t.{}", name, name),
+                )),
+                _ => Err(missing()),
+            }
+        }
+    }
+}
+
+/// Nama tampilan kolom (tanpa kualifikasi tabel).
+pub(crate) fn plain_name(n: &str) -> &str {
+    n.rsplit_once('.').map(|(_, c)| c).unwrap_or(n)
+}
+
 /// Ganti nama kolom dengan posisinya agar evaluasi per-baris cepat.
 pub(crate) fn bind(e: &Expr, cols: &[Column]) -> Result<Expr, DbError> {
     let mut e = e.clone();
     let mut err = None;
     e.rewrite(&mut |x| match x {
-        Expr::Column(name) => match cols.iter().position(|c| c.name == *name) {
-            Some(i) => *x = Expr::ColumnIdx(i),
-            None => {
-                err = Some(DbError::new(
-                    "42703",
-                    format!("kolom \"{}\" tidak ada", name),
-                ))
-            }
+        Expr::Column(name) => match resolve_column(cols, name) {
+            Ok(i) => *x = Expr::ColumnIdx(i),
+            Err(e) => err = Some(e),
         },
+        Expr::Subquery(_) | Expr::InSubquery(..) | Expr::Exists(..) => {
+            err = Some(DbError::new(
+                "0A000",
+                "subquery tidak didukung di posisi ini (subquery berkorelasi belum didukung; pakai JOIN)",
+            ))
+        }
         Expr::Param(n) => {
             err = Some(DbError::new(
                 "42P02",
@@ -528,6 +568,28 @@ pub fn eval_cow<'a>(e: &'a Expr, row: &'a [Value]) -> Result<Cow<'a, Value>, DbE
             ))
         }
         Expr::Cast(x, t) => coerce(eval(x, row)?, *t).map_err(data_err)?,
+        Expr::Case(op, whens, els) => {
+            let base = match op {
+                Some(o) => Some(eval(o, row)?),
+                None => None,
+            };
+            for (w, t) in whens {
+                let hit = match &base {
+                    Some(b) => compare(b, &*eval_cow(w, row)?) == Some(Ordering::Equal),
+                    None => eval_cow(w, row)?.truthy() == Some(true),
+                };
+                if hit {
+                    return eval_cow(t, row);
+                }
+            }
+            match els {
+                Some(e) => return eval_cow(e, row),
+                None => Value::Null,
+            }
+        }
+        Expr::Subquery(_) | Expr::InSubquery(..) | Expr::Exists(..) => {
+            return Err(DbError::new("0A000", "subquery belum dievaluasi"))
+        }
     }))
 }
 
@@ -909,6 +971,14 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
                 },
             }
         }
+        "__distinct_from" => {
+            arity(2)?;
+            Value::Bool(match (vals[0].is_null(), vals[1].is_null()) {
+                (true, true) => false,
+                (true, false) | (false, true) => true,
+                _ => compare(&vals[0], &vals[1]) != Some(Ordering::Equal),
+            })
+        }
         "coalesce" => vals
             .into_iter()
             .find(|v| !v.is_null())
@@ -964,18 +1034,30 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
         Expr::Not(_) | Expr::IsNull(..) | Expr::InList(..) | Expr::Like(..) => DataType::Bool,
         Expr::CountStar => DataType::Int,
         Expr::Cast(_, t) => *t,
+        Expr::Case(_, whens, els) => {
+            for (_, t) in whens {
+                if !matches!(t, Expr::Literal(Value::Null)) {
+                    return expr_type(t, cols);
+                }
+            }
+            els.as_ref().map(|e| expr_type(e, cols)).unwrap_or(DataType::Text)
+        }
+        Expr::Subquery(_) => DataType::Text,
+        Expr::InSubquery(..) | Expr::Exists(..) => DataType::Bool,
         Expr::Function(name, args) => {
             let first = || args.first().map(|a| expr_type(a, cols)).unwrap_or(DataType::Text);
             match name.as_str() {
-                "count" | "length" | "char_length" | "position" | "strpos" | "instr" | "locate"
+                "count" | "count_distinct" | "length" | "char_length" | "position" | "strpos" | "instr" | "locate"
                 | "year" | "month" | "day" | "hour" | "minute" | "second" | "quarter"
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "week" | "datediff"
                 | "pg_backend_pid" => DataType::Int,
-                "avg" => match first() {
+                "string_agg" | "group_concat" => DataType::Text,
+                "bool_and" | "bool_or" | "every" | "__distinct_from" => DataType::Bool,
+                "avg" | "avg_distinct" => match first() {
                     DataType::Float => DataType::Float,
                     _ => DataType::Decimal(FREE),
                 },
-                "sum" => match first() {
+                "sum" | "sum_distinct" => match first() {
                     DataType::Decimal(_) => DataType::Decimal(FREE),
                     t => t,
                 },
@@ -994,7 +1076,7 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "date_trunc" | "to_timestamp" => DataType::Timestamp,
                 "current_date" | "curdate" | "date" | "to_date" => DataType::Date,
                 "age" => DataType::Interval,
-                "min" | "max" | "abs" | "coalesce" | "greatest" | "least" | "nullif" | "ifnull"
+                "min" | "max" | "min_distinct" | "max_distinct" | "abs" | "coalesce" | "greatest" | "least" | "nullif" | "ifnull"
                 | "nvl" | "mod" => first(),
                 "if" => args.get(1).map(|a| expr_type(a, cols)).unwrap_or(DataType::Text),
                 _ => DataType::Text,
@@ -1005,12 +1087,19 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
 
 pub(crate) fn default_name(e: &Expr) -> String {
     match e {
-        Expr::Column(c) => c.clone(),
-        Expr::Function(n, _) => n.clone(),
+        Expr::Column(c) => plain_name(c).to_string(),
+        Expr::Function(n, _) => match n.strip_suffix("_distinct") {
+            Some(b) => b.to_string(),
+            None if n.starts_with("__") => "?column?".into(),
+            None => n.clone(),
+        },
         Expr::CountStar => "count".into(),
-        Expr::Cast(inner, _) => match &**inner {
-            Expr::Column(c) => c.clone(),
-            _ => "?column?".into(),
+        Expr::Case(..) => "case".into(),
+        Expr::Exists(..) => "exists".into(),
+        Expr::Cast(inner, t) => match &**inner {
+            Expr::Column(c) => plain_name(c).to_string(),
+            Expr::Literal(_) => t.pg_name().0.to_string(),
+            other => default_name(other),
         },
         _ => "?column?".into(),
     }
@@ -1028,6 +1117,12 @@ pub(crate) enum AggKind {
     Avg,
     Min,
     Max,
+    CountDistinct,
+    SumDistinct,
+    AvgDistinct,
+    StringAgg,
+    BoolAnd,
+    BoolOr,
 }
 
 #[allow(dead_code)]
@@ -1041,6 +1136,10 @@ pub(crate) struct Acc {
     count: i64,
     sum: Value,
     best: Value,
+    /// nilai unik (COUNT/SUM/AVG DISTINCT)
+    set: Option<Box<HashMap<Key, Value>>>,
+    /// potongan teks untuk string_agg / group_concat
+    strs: Option<Box<(Vec<String>, String)>>,
 }
 
 impl Acc {
@@ -1049,6 +1148,17 @@ impl Acc {
             count: 0,
             sum: Value::Null,
             best: Value::Null,
+            set: None,
+            strs: None,
+        }
+    }
+
+    pub(crate) fn update_str(&mut self, v: &Value, sep: &Value) {
+        if let Some(t) = v.to_text() {
+            let st = self
+                .strs
+                .get_or_insert_with(|| Box::new((Vec::new(), sep.to_text().unwrap_or_default())));
+            st.0.push(t);
         }
     }
 
@@ -1078,6 +1188,18 @@ impl Acc {
                     self.best = v.clone();
                 }
             }
+            AggKind::CountDistinct | AggKind::SumDistinct | AggKind::AvgDistinct => {
+                self.set.get_or_insert_with(Default::default).insert(v.key(), v.clone());
+            }
+            AggKind::BoolAnd | AggKind::BoolOr => {
+                let b = v.truthy().unwrap_or(false);
+                self.best = Value::Bool(match &self.best {
+                    Value::Bool(x) if kind == AggKind::BoolAnd => *x && b,
+                    Value::Bool(x) => *x || b,
+                    _ => b,
+                });
+            }
+            AggKind::StringAgg => self.update_str(v, &Value::Text(",".into())),
             AggKind::CountStar => unreachable!(),
         }
         Ok(())
@@ -1114,9 +1236,25 @@ impl Acc {
                     let _ = self.add_sum(&o.sum);
                 }
             }
-            AggKind::Min | AggKind::Max => {
+            AggKind::Min | AggKind::Max | AggKind::BoolAnd | AggKind::BoolOr => {
                 if !o.best.is_null() {
                     let _ = self.update(kind, Some(&o.best));
+                }
+            }
+            AggKind::CountDistinct | AggKind::SumDistinct | AggKind::AvgDistinct => {
+                if let Some(os) = &o.set {
+                    let set = self.set.get_or_insert_with(Default::default);
+                    for (k, v) in os.iter() {
+                        set.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            AggKind::StringAgg => {
+                if let Some(os) = &o.strs {
+                    match &mut self.strs {
+                        Some(st) => st.0.extend(os.0.iter().cloned()),
+                        None => self.strs = Some(os.clone()),
+                    }
                 }
             }
         }
@@ -1148,7 +1286,24 @@ impl Acc {
                     _ => Value::Null,
                 }
             }
-            AggKind::Min | AggKind::Max => self.best.clone(),
+            AggKind::Min | AggKind::Max | AggKind::BoolAnd | AggKind::BoolOr => self.best.clone(),
+            AggKind::CountDistinct => Value::Int(self.set.as_ref().map_or(0, |s| s.len() as i64)),
+            AggKind::SumDistinct | AggKind::AvgDistinct => {
+                let mut tmp = Acc::new();
+                if let Some(set) = &self.set {
+                    for v in set.values() {
+                        tmp.count += 1;
+                        if tmp.add_sum(v).is_err() {
+                            return Value::Null;
+                        }
+                    }
+                }
+                tmp.finish(if kind == AggKind::SumDistinct { AggKind::Sum } else { AggKind::Avg })
+            }
+            AggKind::StringAgg => match &self.strs {
+                Some(st) => Value::Text(st.0.join(&st.1)),
+                None => Value::Null,
+            },
         }
     }
 }
@@ -1157,16 +1312,31 @@ pub(crate) fn agg_spec(e: &Expr) -> Result<OutSpec, DbError> {
     let kind = match e {
         Expr::CountStar => return Ok(OutSpec::Agg(AggKind::CountStar, None)),
         Expr::Function(n, args) if is_aggregate_name(n) => {
-            if args.len() != 1 {
-                return Err(DbError::new("42883", format!("{}() butuh 1 argumen", n)));
-            }
             let k = match n.as_str() {
                 "count" => AggKind::Count,
                 "sum" => AggKind::Sum,
                 "avg" => AggKind::Avg,
-                "min" => AggKind::Min,
-                _ => AggKind::Max,
+                "min" | "min_distinct" => AggKind::Min,
+                "max" | "max_distinct" => AggKind::Max,
+                "count_distinct" => AggKind::CountDistinct,
+                "sum_distinct" => AggKind::SumDistinct,
+                "avg_distinct" => AggKind::AvgDistinct,
+                "bool_and" | "every" => AggKind::BoolAnd,
+                "bool_or" => AggKind::BoolOr,
+                _ => AggKind::StringAgg,
             };
+            if k == AggKind::StringAgg {
+                let sep = match (n.as_str(), args.len()) {
+                    ("string_agg", 2) => args[1].clone(),
+                    ("group_concat", 1) => Expr::Literal(Value::Text(",".into())),
+                    _ => return Err(DbError::new("42883", format!("{}() butuh argumen (nilai, pemisah)", n))),
+                };
+                let a = args[0].clone();
+                return Ok(OutSpec::Agg(k, Some(Expr::Function("__string_agg".into(), vec![a, sep]))));
+            }
+            if args.len() != 1 {
+                return Err(DbError::new("42883", format!("{}() butuh 1 argumen", n)));
+            }
             return Ok(OutSpec::Agg(k, Some(args[0].clone())));
         }
         _ => None::<AggKind>,
@@ -1258,6 +1428,11 @@ impl Partial {
         for (i, spec) in ctx.specs.iter().enumerate() {
             if let OutSpec::Agg(kind, arg) = spec {
                 match arg {
+                    Some(Expr::Function(n, a)) if *kind == AggKind::StringAgg && n == "__string_agg" => {
+                        let v = eval_cow(&a[0], row)?;
+                        let sep = eval_cow(&a[1], row)?;
+                        accs[i].update_str(&v, &sep);
+                    }
                     Some(a) => accs[i].update(*kind, Some(&*eval_cow(a, row)?))?,
                     None => accs[i].update(*kind, None)?,
                 }

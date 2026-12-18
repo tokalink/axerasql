@@ -75,6 +75,14 @@ pub enum Expr {
     Function(String, Vec<Expr>),
     CountStar,
     Cast(Box<Expr>, DataType),
+    /// CASE [operand] WHEN .. THEN .. [ELSE ..] END
+    Case(Option<Box<Expr>>, Vec<(Expr, Expr)>, Option<Box<Expr>>),
+    /// Subquery skalar: (SELECT ...)
+    Subquery(Box<Select>),
+    /// x [NOT] IN (SELECT ...)
+    InSubquery(Box<Expr>, Box<Select>, bool),
+    /// [NOT] EXISTS (SELECT ...)
+    Exists(Box<Select>, bool),
 }
 
 impl Expr {
@@ -98,8 +106,31 @@ impl Expr {
                     x.visit(f);
                 }
             }
+            Expr::Case(op, whens, els) => {
+                if let Some(o) = op {
+                    o.visit(f);
+                }
+                for (w, t) in whens {
+                    w.visit(f);
+                    t.visit(f);
+                }
+                if let Some(e) = els {
+                    e.visit(f);
+                }
+            }
+            Expr::InSubquery(e, _, _) => e.visit(f),
             _ => {}
         }
+    }
+
+    pub fn has_subquery(&self) -> bool {
+        let mut found = false;
+        self.visit(&mut |x| {
+            if matches!(x, Expr::Subquery(_) | Expr::InSubquery(..) | Expr::Exists(..)) {
+                found = true;
+            }
+        });
+        found
     }
 
     /// Ubah setiap node (post-order).
@@ -121,14 +152,113 @@ impl Expr {
                     x.rewrite(f);
                 }
             }
+            Expr::Case(op, whens, els) => {
+                if let Some(o) = op {
+                    o.rewrite(f);
+                }
+                for (w, t) in whens {
+                    w.rewrite(f);
+                    t.rewrite(f);
+                }
+                if let Some(e) = els {
+                    e.rewrite(f);
+                }
+            }
+            Expr::InSubquery(e, _, _) => e.rewrite(f),
             _ => {}
         }
         f(self);
     }
 }
 
+/// Kunjungi ekspresi termasuk isi subquery di dalamnya.
+pub fn walk_expr_deep(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    e.rewrite(&mut |x| {
+        match x {
+            Expr::Subquery(s) | Expr::Exists(s, _) | Expr::InSubquery(_, s, _) => {
+                s.for_each_expr_mut(f)
+            }
+            _ => {}
+        }
+        f(x);
+    });
+}
+
+fn items_walk(items: &mut [SelectItem], f: &mut dyn FnMut(&mut Expr)) {
+    for it in items {
+        if let SelectItem::Expr(e, _) = it {
+            walk_expr_deep(e, f);
+        }
+    }
+}
+
+impl Select {
+    pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        for (_, c) in &mut self.ctes {
+            c.for_each_expr_mut(f);
+        }
+        if let Some(sq) = self.from_ref.as_mut().and_then(|r| r.subquery.as_mut()) {
+            sq.for_each_expr_mut(f);
+        }
+        for j in &mut self.joins {
+            if let Some(sq) = &mut j.table.subquery {
+                sq.for_each_expr_mut(f);
+            }
+            if let Some(on) = &mut j.on {
+                walk_expr_deep(on, f);
+            }
+        }
+        items_walk(&mut self.items, f);
+        for e in self
+            .filter
+            .iter_mut()
+            .chain(self.having.iter_mut())
+            .chain(self.limit.iter_mut())
+            .chain(self.offset.iter_mut())
+        {
+            walk_expr_deep(e, f);
+        }
+        for e in &mut self.group_by {
+            walk_expr_deep(e, f);
+        }
+        for o in &mut self.order_by {
+            walk_expr_deep(&mut o.expr, f);
+        }
+        for (_, _, sq) in &mut self.set_ops {
+            sq.for_each_expr_mut(f);
+        }
+    }
+
+    /// Query satu tabel sederhana (tanpa JOIN/subquery/CTE/set-op)?
+    pub fn is_simple(&self) -> bool {
+        self.joins.is_empty()
+            && self.ctes.is_empty()
+            && self.set_ops.is_empty()
+            && self.from_ref.as_ref().map_or(true, |r| r.subquery.is_none())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictAction {
+    Nothing,
+    /// DO UPDATE SET ... [WHERE ...]; kolom baris baru dirujuk sebagai excluded.kolom
+    Update(Vec<(String, Expr)>, Option<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    /// Kolom target konflik (None = constraint unik mana pun).
+    pub target: Option<String>,
+    pub action: ConflictAction,
+}
+
 pub fn is_aggregate_name(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "min" | "max" | "avg")
+    matches!(
+        name,
+        "count" | "sum" | "min" | "max" | "avg" | "count_distinct" | "sum_distinct" | "avg_distinct"
+            | "min_distinct" | "max_distinct" | "string_agg" | "group_concat" | "bool_and"
+            | "bool_or" | "every"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -209,7 +339,46 @@ pub enum AlterAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     Wildcard,
+    /// alias.*
+    QualifiedWildcard(String),
     Expr(Expr, Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// Sumber data di FROM/JOIN: tabel bernama atau subquery (derived table).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRef {
+    pub name: String,
+    pub alias: Option<String>,
+    pub subquery: Option<Box<Select>>,
+}
+
+impl TableRef {
+    pub fn visible_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: TableRef,
+    pub on: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,8 +389,17 @@ pub struct OrderItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    pub distinct: bool,
     pub items: Vec<SelectItem>,
+    /// Nama tabel utama (untuk query satu tabel sederhana).
     pub from: Option<String>,
+    /// Detail sumber utama bila memakai alias/subquery.
+    pub from_ref: Option<TableRef>,
+    pub joins: Vec<Join>,
+    /// WITH nama AS (SELECT ...)
+    pub ctes: Vec<(String, Select)>,
+    /// UNION/INTERSECT/EXCEPT [ALL]
+    pub set_ops: Vec<(SetOp, bool, Select)>,
     pub filter: Option<Expr>,
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
@@ -263,6 +441,9 @@ pub enum Statement {
         table: String,
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+        /// INSERT INTO t SELECT ...
+        select: Option<Box<Select>>,
+        on_conflict: Option<OnConflict>,
         returning: Vec<SelectItem>,
     },
     Select(Select),
@@ -270,10 +451,12 @@ pub enum Statement {
         table: String,
         assignments: Vec<(String, Expr)>,
         filter: Option<Expr>,
+        returning: Vec<SelectItem>,
     },
     Delete {
         table: String,
         filter: Option<Expr>,
+        returning: Vec<SelectItem>,
     },
     Begin,
     Commit,
@@ -306,56 +489,53 @@ impl Statement {
     }
 
     pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
-        let items_mut = |items: &mut Vec<SelectItem>, f: &mut dyn FnMut(&mut Expr)| {
-            for it in items {
-                if let SelectItem::Expr(e, _) = it {
-                    e.rewrite(f);
-                }
-            }
-        };
         match self {
             Statement::Insert {
-                rows, returning, ..
+                rows,
+                returning,
+                select,
+                on_conflict,
+                ..
             } => {
                 for r in rows {
                     for e in r {
-                        e.rewrite(f);
+                        walk_expr_deep(e, f);
                     }
                 }
-                items_mut(returning, f);
-            }
-            Statement::Select(s) => {
-                items_mut(&mut s.items, f);
-                for e in s
-                    .filter
-                    .iter_mut()
-                    .chain(s.limit.iter_mut())
-                    .chain(s.offset.iter_mut())
-                {
-                    e.rewrite(f);
+                items_walk(returning, f);
+                if let Some(s) = select {
+                    s.for_each_expr_mut(f);
                 }
-                for e in &mut s.group_by {
-                    e.rewrite(f);
-                }
-                for o in &mut s.order_by {
-                    o.expr.rewrite(f);
+                if let Some(OnConflict { action: ConflictAction::Update(a, w), .. }) = on_conflict {
+                    for (_, e) in a {
+                        walk_expr_deep(e, f);
+                    }
+                    if let Some(w) = w {
+                        walk_expr_deep(w, f);
+                    }
                 }
             }
+            Statement::Select(s) => s.for_each_expr_mut(f),
             Statement::Update {
                 assignments,
                 filter,
+                returning,
                 ..
             } => {
                 for (_, e) in assignments {
-                    e.rewrite(f);
+                    walk_expr_deep(e, f);
                 }
                 if let Some(e) = filter {
-                    e.rewrite(f);
+                    walk_expr_deep(e, f);
                 }
+                items_walk(returning, f);
             }
-            Statement::Delete {
-                filter: Some(e), ..
-            } => e.rewrite(f),
+            Statement::Delete { filter, returning, .. } => {
+                if let Some(e) = filter {
+                    walk_expr_deep(e, f);
+                }
+                items_walk(returning, f);
+            }
             _ => {}
         }
     }
@@ -467,6 +647,24 @@ impl fmt::Display for Expr {
             }
             Expr::CountStar => write!(f, "count(*)"),
             Expr::Cast(e, t) => write!(f, "CAST({} AS {})", e, t.sql_name()),
+            Expr::Case(op, whens, els) => {
+                write!(f, "(CASE")?;
+                if let Some(o) = op {
+                    write!(f, " {}", o)?;
+                }
+                for (w, t) in whens {
+                    write!(f, " WHEN {} THEN {}", w, t)?;
+                }
+                if let Some(e) = els {
+                    write!(f, " ELSE {}", e)?;
+                }
+                write!(f, " END)")
+            }
+            Expr::Subquery(_) => write!(f, "(SELECT ...)"),
+            Expr::InSubquery(e, _, neg) => {
+                write!(f, "({} {}IN (SELECT ...))", e, if *neg { "NOT " } else { "" })
+            }
+            Expr::Exists(_, neg) => write!(f, "({}EXISTS (SELECT ...))", if *neg { "NOT " } else { "" }),
         }
     }
 }
@@ -575,6 +773,7 @@ impl fmt::Display for Statement {
                 table,
                 assignments,
                 filter,
+                ..
             } => {
                 write!(f, "UPDATE {} SET ", quote_ident(table))?;
                 let a: Vec<String> = assignments
@@ -587,7 +786,7 @@ impl fmt::Display for Statement {
                 }
                 Ok(())
             }
-            Statement::Delete { table, filter } => {
+            Statement::Delete { table, filter, .. } => {
                 write!(f, "DELETE FROM {}", quote_ident(table))?;
                 if let Some(w) = filter {
                     write!(f, " WHERE {}", w)?;

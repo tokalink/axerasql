@@ -148,6 +148,61 @@ impl Table {
         Ok(found)
     }
 
+    /// Cari baris yang bentrok (PRIMARY KEY / UNIQUE) untuk ON CONFLICT.
+    pub(super) fn find_conflict(
+        &self,
+        tx: TxId,
+        row: &[Value],
+        target: Option<&str>,
+        batch: &[Vec<Value>],
+    ) -> Result<Conflict, DbError> {
+        let mut cols: Vec<usize> = Vec::new();
+        match target {
+            Some(c) => {
+                let ci = self.col_index(plain_name(c)).ok_or_else(|| col_err(c))?;
+                if self.pk != Some(ci) && !self.indexes.iter().any(|i| i.unique && i.col == ci) {
+                    return Err(DbError::new(
+                        "42P10",
+                        format!("kolom \"{}\" bukan PRIMARY KEY/UNIQUE untuk ON CONFLICT", c),
+                    ));
+                }
+                cols.push(ci);
+            }
+            None => {
+                cols.extend(self.pk);
+                cols.extend(self.indexes.iter().filter(|i| i.unique).map(|i| i.col));
+            }
+        }
+        for ci in cols {
+            let v = &row[ci];
+            if v.is_null() {
+                continue;
+            }
+            let k = v.key();
+            if batch.iter().any(|b| b[ci].key() == k) {
+                return Ok(Conflict::Batch);
+            }
+            let slots: Vec<usize> = if self.pk == Some(ci) {
+                self.pk_index.get(&k).copied().into_iter().collect()
+            } else {
+                self.indexes
+                    .iter()
+                    .filter(|i| i.col == ci)
+                    .flat_map(|i| i.set.range((k.clone(), 0)..=(k.clone(), usize::MAX)).map(|(_, s)| *s))
+                    .collect()
+            };
+            for s in slots {
+                if let Some(o) = self.conflict(s, tx) {
+                    return Err(DbError::wait(o));
+                }
+                if matches!(&self.rows[s], Some(r) if r[ci].key() == k) {
+                    return Ok(Conflict::Existing(s));
+                }
+            }
+        }
+        Ok(Conflict::None)
+    }
+
     fn fk_columns(&self) -> impl Iterator<Item = (usize, &String, &String)> {
         self.columns
             .iter()

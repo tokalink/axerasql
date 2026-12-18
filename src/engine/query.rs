@@ -1,0 +1,721 @@
+//! Query kompleks: WITH (CTE), UNION/INTERSECT/EXCEPT, subquery, DISTINCT, dan JOIN
+//! (hash join, index nested-loop join, nested loop; INNER/LEFT/RIGHT/FULL/CROSS).
+//!
+//! Sumber data hasil JOIN/subquery dibentuk menjadi tabel sementara berkolom
+//! "alias.kolom", lalu diproses pipeline SELECT biasa (WHERE, GROUP BY, ORDER BY,
+//! LIMIT, agregasi paralel).
+
+use super::*;
+use std::borrow::Cow;
+
+/// Tabel sementara yang terlihat oleh query (hasil CTE).
+#[derive(Default)]
+pub(super) struct Scope<'p> {
+    tables: HashMap<String, Table>,
+    parent: Option<&'p Scope<'p>>,
+}
+
+impl<'p> Scope<'p> {
+    fn get(&self, name: &str) -> Option<&Table> {
+        self.tables
+            .get(name)
+            .or_else(|| self.parent.and_then(|p| p.get(name)))
+    }
+}
+
+/// Kunci untuk mencocokkan nilai antar tipe (1 = 1.0 = 1.00).
+fn join_key(v: &Value) -> Key {
+    match v {
+        Value::Int(i) => Key::Dec(*i as i128, 0),
+        Value::Decimal(d) => {
+            let n = d.normalize();
+            Key::Dec(n.m, n.s)
+        }
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 1e18 => Key::Dec(*f as i128, 0),
+        Value::Date(d) => Key::Ts(*d as i64 * crate::datetime::MICROS_PER_DAY),
+        v => v.key(),
+    }
+}
+
+/// Ubah hasil query menjadi tabel sementara.
+fn result_to_table(name: &str, r: QueryResult) -> Table {
+    let cols: Vec<Column> = r
+        .columns
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(n, t)| Column {
+            name: n,
+            dtype: t,
+            not_null: false,
+            primary_key: false,
+            auto_increment: false,
+            default: None,
+            references: None,
+        })
+        .collect();
+    let mut t = Table::new(0, name.to_string(), cols);
+    for (i, row) in r.rows.into_iter().enumerate() {
+        t.push_row(row, i as u64 + 1);
+    }
+    t
+}
+
+/// Sumber-sumber mana yang dirujuk ekspresi (berdasarkan rentang kolom).
+fn sources_of(e: &Expr, offsets: &[usize]) -> Vec<usize> {
+    let mut out = Vec::new();
+    e.visit(&mut |x| {
+        if let Expr::ColumnIdx(i) = x {
+            let s = offsets.partition_point(|o| *o <= *i) - 1;
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    });
+    out
+}
+
+fn shift(e: &Expr, by: usize) -> Expr {
+    let mut e = e.clone();
+    e.rewrite(&mut |x| {
+        if let Expr::ColumnIdx(i) = x {
+            *i -= by;
+        }
+    });
+    e
+}
+
+fn and_all(es: Vec<Expr>) -> Option<Expr> {
+    es.into_iter()
+        .reduce(|a, b| Expr::Binary(Box::new(a), BinOp::And, Box::new(b)))
+}
+
+fn passes(filter: &Option<Expr>, row: &[Value]) -> Result<bool, DbError> {
+    match filter {
+        None => Ok(true),
+        Some(f) => Ok(eval_cow(f, row)?.truthy() == Some(true)),
+    }
+}
+
+impl Database {
+    pub(super) fn run_select(&self, s: &Select, tx: TxId) -> Result<QueryResult, DbError> {
+        self.run_query(s, tx, &Scope::default(), false)
+    }
+
+    pub(super) fn describe_select(&self, s: &Select) -> Result<QueryResult, DbError> {
+        self.run_query(s, 0, &Scope::default(), true)
+    }
+
+    pub(super) fn run_query(
+        &self,
+        s: &Select,
+        tx: TxId,
+        scope: &Scope,
+        describe: bool,
+    ) -> Result<QueryResult, DbError> {
+        if !s.ctes.is_empty() {
+            let mut sc = Scope { tables: HashMap::new(), parent: Some(scope) };
+            for (name, q) in &s.ctes {
+                let r = self.run_query(q, tx, &sc, describe)?;
+                sc.tables.insert(name.clone(), result_to_table(name, r));
+            }
+            let mut inner = s.clone();
+            inner.ctes.clear();
+            return self.run_query(&inner, tx, &sc, describe);
+        }
+        if !s.set_ops.is_empty() {
+            return self.run_set_ops(s, tx, scope, describe);
+        }
+        self.run_core(s, tx, scope, describe)
+    }
+
+    fn run_set_ops(&self, s: &Select, tx: TxId, scope: &Scope, describe: bool) -> Result<QueryResult, DbError> {
+        let mut first = s.clone();
+        first.set_ops.clear();
+        first.order_by.clear();
+        first.limit = None;
+        first.offset = None;
+        let mut acc = self.run_query(&first, tx, scope, describe)?;
+        let ncols = acc.columns.as_ref().map_or(0, |c| c.len());
+        let row_key = |r: &[Value]| -> Vec<Key> { r.iter().map(join_key).collect() };
+        for (op, all, q) in &s.set_ops {
+            let r = self.run_query(q, tx, scope, describe)?;
+            if r.columns.as_ref().map_or(0, |c| c.len()) != ncols {
+                return Err(DbError::new(
+                    "42601",
+                    "setiap bagian UNION/INTERSECT/EXCEPT harus punya jumlah kolom yang sama",
+                ));
+            }
+            // tipe kolom: bila berbeda, pakai yang lebih umum
+            if let (Some(a), Some(b)) = (acc.columns.as_mut(), r.columns.as_ref()) {
+                for (x, y) in a.iter_mut().zip(b) {
+                    if x.1 != y.1 {
+                        x.1 = match (x.1, y.1) {
+                            (DataType::Int, DataType::Decimal(_)) | (DataType::Decimal(_), DataType::Int) => {
+                                DataType::Decimal(crate::decimal::FREE)
+                            }
+                            (a, b) if a.is_numeric() && b.is_numeric() => DataType::Float,
+                            (DataType::Date, DataType::Timestamp) => DataType::Timestamp,
+                            _ => DataType::Text,
+                        };
+                    }
+                }
+            }
+            match (op, all) {
+                (SetOp::Union, true) => acc.rows.extend(r.rows),
+                (SetOp::Union, false) => {
+                    acc.rows.extend(r.rows);
+                    let mut seen = HashSet::new();
+                    acc.rows.retain(|row| seen.insert(row_key(row)));
+                }
+                (SetOp::Intersect, _) => {
+                    let other: HashSet<Vec<Key>> = r.rows.iter().map(|x| row_key(x)).collect();
+                    let mut seen = HashSet::new();
+                    acc.rows.retain(|row| {
+                        let k = row_key(row);
+                        other.contains(&k) && (*all || seen.insert(k))
+                    });
+                }
+                (SetOp::Except, _) => {
+                    let other: HashSet<Vec<Key>> = r.rows.iter().map(|x| row_key(x)).collect();
+                    let mut seen = HashSet::new();
+                    acc.rows.retain(|row| {
+                        let k = row_key(row);
+                        !other.contains(&k) && (*all || seen.insert(k))
+                    });
+                }
+            }
+        }
+        // ORDER BY / LIMIT berlaku untuk hasil gabungan (berdasarkan kolom output)
+        let names: Vec<String> = acc.columns.as_ref().map(|c| c.iter().map(|x| x.0.clone()).collect()).unwrap_or_default();
+        let mut keys = Vec::new();
+        for o in &s.order_by {
+            let i = match &o.expr {
+                Expr::Literal(Value::Int(n)) if *n >= 1 && (*n as usize) <= ncols => *n as usize - 1,
+                Expr::Column(c) => names
+                    .iter()
+                    .position(|n| n == plain_name(c))
+                    .ok_or_else(|| DbError::new("42703", format!("kolom \"{}\" tidak ada di hasil UNION", c)))?,
+                _ => {
+                    return Err(DbError::new(
+                        "0A000",
+                        "ORDER BY pada UNION hanya boleh memakai nama/posisi kolom output",
+                    ))
+                }
+            };
+            keys.push((i, o.desc));
+        }
+        if !keys.is_empty() {
+            acc.rows.sort_by(|a, b| {
+                for (i, d) in &keys {
+                    let c = order_cmp(&a[*i], &b[*i]);
+                    if c != Ordering::Equal {
+                        return if *d { c.reverse() } else { c };
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+        let limit = const_usize(s.limit.as_ref(), "LIMIT")?;
+        let offset = const_usize(s.offset.as_ref(), "OFFSET")?.unwrap_or(0);
+        acc.rows.drain(..offset.min(acc.rows.len()));
+        if let Some(l) = limit {
+            acc.rows.truncate(l);
+        }
+        acc.tag = format!("SELECT {}", acc.rows.len());
+        Ok(acc)
+    }
+
+    /// Ganti subquery (tidak berkorelasi) dengan hasilnya.
+    pub(super) fn resolve_subqueries(
+        &self,
+        e: &mut Expr,
+        tx: TxId,
+        scope: &Scope,
+        describe: bool,
+    ) -> Result<(), DbError> {
+        let mut err = None;
+        e.rewrite(&mut |x| {
+            if err.is_some() {
+                return;
+            }
+            let run = |q: &Select| -> Result<QueryResult, DbError> {
+                self.run_query(q, tx, scope, describe).map_err(|mut e| {
+                    if e.code == "42703" {
+                        e.message.push_str(" (subquery berkorelasi belum didukung; ubah menjadi JOIN)");
+                    }
+                    e
+                })
+            };
+            let r: Result<Option<Expr>, DbError> = (|| {
+                Ok(match x {
+                    Expr::Subquery(q) => {
+                        let r = run(q)?;
+                        if r.columns.as_ref().map_or(0, |c| c.len()) != 1 {
+                            return Err(DbError::new("42601", "subquery skalar harus menghasilkan tepat satu kolom"));
+                        }
+                        if r.rows.len() > 1 {
+                            return Err(DbError::new("21000", "subquery skalar menghasilkan lebih dari satu baris"));
+                        }
+                        let v = r.rows.into_iter().next().map(|mut row| row.remove(0)).unwrap_or(Value::Null);
+                        Some(Expr::Literal(v))
+                    }
+                    Expr::InSubquery(lhs, q, neg) => {
+                        let r = run(q)?;
+                        if r.columns.as_ref().map_or(0, |c| c.len()) != 1 {
+                            return Err(DbError::new("42601", "subquery IN harus menghasilkan tepat satu kolom"));
+                        }
+                        let mut seen = HashSet::new();
+                        let list: Vec<Expr> = r
+                            .rows
+                            .into_iter()
+                            .filter_map(|mut row| {
+                                let v = row.remove(0);
+                                seen.insert(join_key(&v)).then_some(Expr::Literal(v))
+                            })
+                            .collect();
+                        Some(Expr::InList(lhs.clone(), list, *neg))
+                    }
+                    Expr::Exists(q, neg) => {
+                        let mut q2 = (**q).clone();
+                        if q2.set_ops.is_empty() && q2.group_by.is_empty() && q2.having.is_none() {
+                            q2.limit = Some(Expr::Literal(Value::Int(1)));
+                        }
+                        let r = run(&q2)?;
+                        Some(Expr::Literal(Value::Bool(r.rows.is_empty() == *neg)))
+                    }
+                    _ => None,
+                })
+            })();
+            match r {
+                Ok(Some(n)) => *x = n,
+                Ok(None) => {}
+                Err(e) => err = Some(e),
+            }
+        });
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn resolve_select_subqueries(
+        &self,
+        s: &mut Select,
+        tx: TxId,
+        scope: &Scope,
+        describe: bool,
+    ) -> Result<(), DbError> {
+        let mut exprs: Vec<&mut Expr> = Vec::new();
+        for it in &mut s.items {
+            if let SelectItem::Expr(e, _) = it {
+                exprs.push(e);
+            }
+        }
+        exprs.extend(s.filter.iter_mut());
+        exprs.extend(s.having.iter_mut());
+        for j in &mut s.joins {
+            exprs.extend(j.on.iter_mut());
+        }
+        for e in exprs {
+            if e.has_subquery() {
+                self.resolve_subqueries(e, tx, scope, describe)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn select_has_subquery(s: &Select) -> bool {
+        s.items.iter().any(|i| matches!(i, SelectItem::Expr(e, _) if e.has_subquery()))
+            || s.filter.as_ref().map_or(false, |e| e.has_subquery())
+            || s.having.as_ref().map_or(false, |e| e.has_subquery())
+            || s.joins.iter().any(|j| j.on.as_ref().map_or(false, |e| e.has_subquery()))
+    }
+
+    fn run_core(&self, s: &Select, tx: TxId, scope: &Scope, describe: bool) -> Result<QueryResult, DbError> {
+        let mut s: Cow<Select> = Cow::Borrowed(s);
+        if Self::select_has_subquery(&s) {
+            self.resolve_select_subqueries(s.to_mut(), tx, scope, describe)?;
+        }
+        let simple = s.joins.is_empty() && s.from_ref.as_ref().map_or(true, |r| r.subquery.is_none());
+        let temp;
+        let table: Option<&Table> = if simple {
+            match &s.from {
+                Some(n) => Some(match scope.get(n) {
+                    Some(t) => t,
+                    None => self.table(n)?,
+                }),
+                None => None,
+            }
+        } else {
+            temp = self.build_from(&s, tx, scope, describe)?;
+            Some(&temp)
+        };
+        if describe {
+            let p = self.plan_select(&s, table)?;
+            return Ok(QueryResult {
+                columns: Some(p.outputs.iter().map(|(n, _)| n.clone()).zip(p.types).collect()),
+                rows: vec![],
+                tag: "SELECT 0".into(),
+            });
+        }
+        if !s.distinct {
+            return self.run_select_on(&s, tx, table);
+        }
+        // DISTINCT: jalankan tanpa LIMIT/OFFSET, buang duplikat, lalu potong
+        let (limit, offset) = (
+            const_usize(s.limit.as_ref(), "LIMIT")?,
+            const_usize(s.offset.as_ref(), "OFFSET")?.unwrap_or(0),
+        );
+        let s2 = s.to_mut();
+        s2.limit = None;
+        s2.offset = None;
+        let mut r = self.run_select_on(s2, tx, table)?;
+        let mut seen = HashSet::new();
+        r.rows.retain(|row| seen.insert(row.iter().map(join_key).collect::<Vec<_>>()));
+        r.rows.drain(..offset.min(r.rows.len()));
+        if let Some(l) = limit {
+            r.rows.truncate(l);
+        }
+        r.tag = format!("SELECT {}", r.rows.len());
+        Ok(r)
+    }
+
+    /// Bentuk tabel sementara dari FROM + JOIN.
+    fn build_from(&self, s: &Select, tx: TxId, scope: &Scope, describe: bool) -> Result<Table, DbError> {
+        // 1) kumpulkan sumber
+        let mut refs: Vec<&TableRef> = Vec::new();
+        let base_ref;
+        match &s.from_ref {
+            Some(r) => refs.push(r),
+            None => {
+                base_ref = TableRef { name: s.from.clone().unwrap_or_default(), alias: None, subquery: None };
+                refs.push(&base_ref);
+            }
+        }
+        for j in &s.joins {
+            refs.push(&j.table);
+        }
+        let mut srcs: Vec<(String, Cow<Table>)> = Vec::with_capacity(refs.len());
+        for r in &refs {
+            let alias = r.visible_name().to_string();
+            if srcs.iter().any(|(a, _)| *a == alias) {
+                return Err(DbError::new(
+                    "42712",
+                    format!("nama tabel \"{}\" dipakai lebih dari sekali; beri alias berbeda", alias),
+                ));
+            }
+            let t: Cow<Table> = match &r.subquery {
+                Some(q) => Cow::Owned(result_to_table(&alias, self.run_query(q, tx, scope, describe)?)),
+                None => match scope.get(&r.name) {
+                    Some(t) => Cow::Borrowed(t),
+                    None => Cow::Borrowed(self.table(&r.name)?),
+                },
+            };
+            srcs.push((alias, t));
+        }
+        // 2) kolom gabungan "alias.kolom"
+        let mut offsets = Vec::with_capacity(srcs.len() + 1);
+        let mut all_cols: Vec<Column> = Vec::new();
+        let mut local_cols: Vec<Vec<Column>> = Vec::new();
+        for (alias, t) in &srcs {
+            offsets.push(all_cols.len());
+            let mut lc = Vec::new();
+            for c in &t.columns {
+                let mut c2 = c.clone();
+                c2.name = format!("{}.{}", alias, plain_name(&c.name));
+                c2.primary_key = false;
+                c2.auto_increment = false;
+                c2.not_null = false;
+                c2.references = None;
+                c2.default = None;
+                lc.push(c2.clone());
+                all_cols.push(c2);
+            }
+            local_cols.push(lc);
+        }
+        offsets.push(all_cols.len());
+        let width = all_cols.len();
+        let mut out = Table::new(0, "join".into(), all_cols.clone());
+        if describe {
+            return Ok(out);
+        }
+
+        // 3) sumber yang bisa bernilai NULL karena outer join
+        let n = srcs.len();
+        let mut nullable = vec![false; n];
+        for (j, join) in s.joins.iter().enumerate() {
+            let k = j + 1;
+            match join.kind {
+                JoinKind::Left => nullable[k] = true,
+                JoinKind::Right => (0..k).for_each(|i| nullable[i] = true),
+                JoinKind::Full => (0..=k).for_each(|i| nullable[i] = true),
+                _ => {}
+            }
+        }
+        // 4) konjungsi WHERE yang bisa didorong ke satu sumber
+        let mut where_conj: Vec<(Expr, Vec<usize>)> = Vec::new();
+        if let Some(f) = &s.filter {
+            let mut cs = Vec::new();
+            split_and(f, &mut cs);
+            for c in cs {
+                if contains_aggregate(c) {
+                    continue;
+                }
+                if let Ok(b) = bind(c, &all_cols) {
+                    let srcs_used = sources_of(&b, &offsets);
+                    where_conj.push((b, srcs_used));
+                }
+            }
+        }
+        let local_filter = |k: usize, extra: &[Expr]| -> Option<Expr> {
+            let mut fs: Vec<Expr> = Vec::new();
+            if !nullable[k] {
+                for (b, used) in &where_conj {
+                    if used.len() == 1 && used[0] == k {
+                        fs.push(shift(b, offsets[k]));
+                    }
+                }
+            }
+            fs.extend(extra.iter().cloned());
+            and_all(fs)
+        };
+        let scan = |k: usize, filter: Option<Expr>| -> Result<Vec<Vec<Value>>, DbError> {
+            let t = &srcs[k].1;
+            let mut rows = Vec::new();
+            t.for_each_match(tx, filter.as_ref(), |_, r| {
+                rows.push(r.to_vec());
+                Ok(true)
+            })?;
+            Ok(rows)
+        };
+
+        // 5) sumber pertama
+        let mut cur: Vec<Vec<Value>> = scan(0, local_filter(0, &[]))?;
+
+        // 6) gabungkan sumber berikutnya satu per satu
+        for (j, join) in s.joins.iter().enumerate() {
+            let k = j + 1;
+            let (off, nk) = (offsets[k], offsets[k + 1] - offsets[k]);
+            let prefix = &all_cols[..offsets[k + 1]];
+            let mut on_conj: Vec<Expr> = Vec::new();
+            if let Some(on) = &join.on {
+                let mut cs = Vec::new();
+                split_and(on, &mut cs);
+                for c in cs {
+                    on_conj.push(bind(c, prefix)?);
+                }
+            }
+            // pasangan equi-join: kiri (sumber < k) = kanan (sumber k)
+            let mut keys_l: Vec<Expr> = Vec::new();
+            let mut keys_r: Vec<Expr> = Vec::new();
+            let mut residual: Vec<Expr> = Vec::new();
+            let mut right_only: Vec<Expr> = Vec::new();
+            let classify = |e: &Expr, keys_l: &mut Vec<Expr>, keys_r: &mut Vec<Expr>| -> bool {
+                if let Expr::Binary(a, BinOp::Eq, b) = e {
+                    let (sa, sb) = (sources_of(a, &offsets), sources_of(b, &offsets));
+                    let left_side = |v: &Vec<usize>| !v.is_empty() && v.iter().all(|x| *x < k);
+                    let right_side = |v: &Vec<usize>| v.len() == 1 && v[0] == k;
+                    if left_side(&sa) && right_side(&sb) {
+                        keys_l.push((**a).clone());
+                        keys_r.push(shift(b, off));
+                        return true;
+                    }
+                    if left_side(&sb) && right_side(&sa) {
+                        keys_l.push((**b).clone());
+                        keys_r.push(shift(a, off));
+                        return true;
+                    }
+                }
+                false
+            };
+            for c in on_conj {
+                if classify(&c, &mut keys_l, &mut keys_r) {
+                    continue;
+                }
+                let used = sources_of(&c, &offsets);
+                if used.len() == 1 && used[0] == k && matches!(join.kind, JoinKind::Inner | JoinKind::Left) {
+                    right_only.push(shift(&c, off));
+                } else {
+                    residual.push(c);
+                }
+            }
+            if matches!(join.kind, JoinKind::Inner | JoinKind::Cross) && !nullable[k] {
+                // WHERE a.x = b.y pada join koma / INNER juga dipakai sebagai kunci join
+                for (b, used) in &where_conj {
+                    if used.iter().all(|x| *x <= k) && used.contains(&k) && used.len() > 1 {
+                        let mut kl = Vec::new();
+                        let mut kr = Vec::new();
+                        if classify(b, &mut kl, &mut kr) {
+                            keys_l.extend(kl);
+                            keys_r.extend(kr);
+                        }
+                    }
+                }
+            }
+            let residual = and_all(residual);
+            let right_filter = local_filter(k, &right_only);
+            let right_t = &srcs[k].1;
+            let keep_left = matches!(join.kind, JoinKind::Left | JoinKind::Full);
+            let keep_right = matches!(join.kind, JoinKind::Right | JoinKind::Full);
+            let mut next: Vec<Vec<Value>> = Vec::new();
+            let combine = |l: &[Value], r: &[Value]| -> Vec<Value> {
+                let mut row = Vec::with_capacity(offsets[k + 1]);
+                row.extend_from_slice(l);
+                row.extend_from_slice(r);
+                row
+            };
+
+            // index nested-loop: sisi kiri kecil, kolom kanan ber-index
+            let idx_col = match (keys_r.first(), keys_r.len()) {
+                (Some(Expr::ColumnIdx(c)), 1) => Some(*c),
+                _ => None,
+            };
+            let indexed = idx_col.map_or(false, |c| {
+                right_t.pk == Some(c) || right_t.indexes.iter().any(|i| i.col == c)
+            });
+            if indexed && !keep_right && cur.len().saturating_mul(8) < right_t.live.max(64) {
+                let c = idx_col.unwrap();
+                let dt = right_t.columns[c].dtype;
+                for l in &cur {
+                    let v = eval(&keys_l[0], l)?;
+                    let mut matched = false;
+                    if !v.is_null() {
+                        if let Ok(v) = coerce(v, dt) {
+                            let k0 = v.key();
+                            let slots: Vec<usize> = if right_t.pk == Some(c) {
+                                right_t.pk_index.get(&k0).copied().into_iter().collect()
+                            } else {
+                                let idx = right_t.indexes.iter().find(|i| i.col == c).unwrap();
+                                idx.set
+                                    .range((k0.clone(), 0)..=(k0.clone(), usize::MAX))
+                                    .map(|(_, s)| *s)
+                                    .collect()
+                            };
+                            for sl in slots {
+                                let Some(r) = right_t.visible(sl, tx) else { continue };
+                                if r[c].key() != k0 || !passes(&right_filter, r)? {
+                                    continue;
+                                }
+                                let row = combine(l, r);
+                                if passes(&residual, &row)? {
+                                    matched = true;
+                                    next.push(row);
+                                }
+                            }
+                        }
+                    }
+                    if !matched && keep_left {
+                        let mut row = l.clone();
+                        row.resize(offsets[k + 1], Value::Null);
+                        next.push(row);
+                    }
+                }
+                cur = next;
+                continue;
+            }
+
+            let right_rows = scan_with(right_t, tx, &right_filter)?;
+            let mut right_matched = vec![false; if keep_right { right_rows.len() } else { 0 }];
+            if !keys_l.is_empty() {
+                // hash join: bangun tabel hash dari sisi yang lebih kecil? (selalu kanan, sederhana & stabil)
+                let mut ht: HashMap<Vec<Key>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+                'rows: for (i, r) in right_rows.iter().enumerate() {
+                    let mut kv = Vec::with_capacity(keys_r.len());
+                    for e in &keys_r {
+                        let v = eval_cow(e, r)?;
+                        if v.is_null() {
+                            continue 'rows;
+                        }
+                        kv.push(join_key(&v));
+                    }
+                    ht.entry(kv).or_default().push(i);
+                }
+                'left: for l in &cur {
+                    let mut kv = Vec::with_capacity(keys_l.len());
+                    let mut null = false;
+                    for e in &keys_l {
+                        let v = eval_cow(e, l)?;
+                        if v.is_null() {
+                            null = true;
+                            break;
+                        }
+                        kv.push(join_key(&v));
+                    }
+                    let mut matched = false;
+                    if !null {
+                        if let Some(list) = ht.get(&kv) {
+                            for &i in list {
+                                let row = combine(l, &right_rows[i]);
+                                if passes(&residual, &row)? {
+                                    matched = true;
+                                    if keep_right {
+                                        right_matched[i] = true;
+                                    }
+                                    next.push(row);
+                                }
+                            }
+                        }
+                    }
+                    if !matched && keep_left {
+                        let mut row = l.clone();
+                        row.resize(offsets[k + 1], Value::Null);
+                        next.push(row);
+                    }
+                    continue 'left;
+                }
+            } else {
+                // nested loop
+                let limit_rows = 50_000_000usize;
+                if cur.len().saturating_mul(right_rows.len().max(1)) > limit_rows && residual.is_none() && join.kind == JoinKind::Cross {
+                    return Err(DbError::new(
+                        "54000",
+                        "CROSS JOIN terlalu besar (lebih dari 50 juta baris); tambahkan kondisi JOIN",
+                    ));
+                }
+                for l in &cur {
+                    let mut matched = false;
+                    for (i, r) in right_rows.iter().enumerate() {
+                        let row = combine(l, r);
+                        if passes(&residual, &row)? {
+                            matched = true;
+                            if keep_right {
+                                right_matched[i] = true;
+                            }
+                            next.push(row);
+                        }
+                    }
+                    if !matched && keep_left {
+                        let mut row = l.clone();
+                        row.resize(offsets[k + 1], Value::Null);
+                        next.push(row);
+                    }
+                }
+            }
+            if keep_right {
+                for (i, r) in right_rows.iter().enumerate() {
+                    if !right_matched[i] {
+                        let mut row = vec![Value::Null; off];
+                        row.extend_from_slice(r);
+                        next.push(row);
+                    }
+                }
+            }
+            let _ = nk;
+            cur = next;
+        }
+        for (i, mut row) in cur.into_iter().enumerate() {
+            row.resize(width, Value::Null);
+            out.push_row(row, i as u64 + 1);
+        }
+        Ok(out)
+    }
+}
+
+fn scan_with(t: &Table, tx: TxId, filter: &Option<Expr>) -> Result<Vec<Vec<Value>>, DbError> {
+    let mut rows = Vec::new();
+    t.for_each_match(tx, filter.as_ref(), |_, r| {
+        rows.push(r.to_vec());
+        Ok(true)
+    })?;
+    Ok(rows)
+}

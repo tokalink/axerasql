@@ -14,6 +14,7 @@ use crate::expr::*;
 use crate::parser::parse_sql;
 use crate::value::*;
 use crate::wal::{decode_record, LogEntry, TxnEncoder, Wal};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -22,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod ddl;
+mod query;
 
 pub type TxId = u64;
 
@@ -1100,20 +1102,60 @@ impl Database {
                 table,
                 columns,
                 rows,
+                select,
+                on_conflict,
                 returning,
-            } => self.with_table(table, |db, t| db.exec_insert(tx, t, columns, rows, returning)),
+            } => {
+                let mut rows: Cow<Vec<Vec<Expr>>> = Cow::Borrowed(rows);
+                if let Some(q) = select {
+                    let r = self.run_select(q, tx)?;
+                    rows = Cow::Owned(
+                        r.rows
+                            .into_iter()
+                            .map(|row| row.into_iter().map(Expr::Literal).collect())
+                            .collect(),
+                    );
+                } else if rows.iter().flatten().any(|e| e.has_subquery()) {
+                    let mut owned = rows.into_owned();
+                    for e in owned.iter_mut().flatten() {
+                        self.resolve_subqueries(e, tx, &Default::default(), false)?;
+                    }
+                    rows = Cow::Owned(owned);
+                }
+                self.with_table(table, |db, t| {
+                    db.exec_insert(tx, t, columns, &rows, on_conflict.as_ref(), returning)
+                })
+            }
             Statement::Update {
                 table,
                 assignments,
                 filter,
+                returning,
             } => {
-                let n = self.with_table(table, |db, t| {
-                    db.exec_update(tx, t, assignments, filter.as_ref())
-                })?;
-                Ok(QueryResult::command(format!("UPDATE {}", n)))
+                let mut assignments: Cow<Vec<(String, Expr)>> = Cow::Borrowed(assignments);
+                let mut filter: Cow<Option<Expr>> = Cow::Borrowed(filter);
+                if assignments.iter().any(|(_, e)| e.has_subquery()) {
+                    for (_, e) in assignments.to_mut().iter_mut() {
+                        self.resolve_subqueries(e, tx, &Default::default(), false)?;
+                    }
+                }
+                if filter.as_ref().as_ref().map_or(false, |f| f.has_subquery()) {
+                    if let Some(f) = filter.to_mut() {
+                        self.resolve_subqueries(f, tx, &Default::default(), false)?;
+                    }
+                }
+                self.with_table(table, |db, t| {
+                    db.exec_update(tx, t, &assignments, filter.as_ref().as_ref(), returning)
+                })
             }
-            Statement::Delete { table, filter } => {
-                self.with_table(table, |db, t| db.exec_delete(tx, t, filter.as_ref()))
+            Statement::Delete { table, filter, returning } => {
+                let mut filter: Cow<Option<Expr>> = Cow::Borrowed(filter);
+                if filter.as_ref().as_ref().map_or(false, |f| f.has_subquery()) {
+                    if let Some(f) = filter.to_mut() {
+                        self.resolve_subqueries(f, tx, &Default::default(), false)?;
+                    }
+                }
+                self.with_table(table, |db, t| db.exec_delete(tx, t, filter.as_ref().as_ref(), returning))
             }
             other => Err(DbError::new(
                 "0A000",
@@ -1159,19 +1201,12 @@ impl Database {
             .bind_params(&vec![Value::Null; stmt.max_param()])
             .map_err(syntax)?;
         match &stmt {
-            Statement::Select(s) => {
-                let p = self.plan_select(s)?;
-                Ok(Some(
-                    p.outputs
-                        .iter()
-                        .map(|(n, _)| n.clone())
-                        .zip(p.types)
-                        .collect(),
-                ))
-            }
-            Statement::Insert {
-                table, returning, ..
-            } if !returning.is_empty() => {
+            Statement::Select(s) => Ok(self.describe_select(s)?.columns),
+            Statement::Insert { table, returning, .. }
+            | Statement::Update { table, returning, .. }
+            | Statement::Delete { table, returning, .. }
+                if !returning.is_empty() =>
+            {
                 let t = self.table(table)?;
                 let outs = expand_items(returning, &t.columns)?;
                 Ok(Some(
@@ -1206,7 +1241,7 @@ impl Database {
             .and_then(|t| self.tables.get(t))
             .map(|t| &t.columns[..])
             .unwrap_or(NO_COLUMNS);
-        let col_type = |name: &str| cols.iter().find(|c| c.name == name).map(|c| c.dtype);
+        let col_type = |name: &str| cols.iter().find(|c| c.name == plain_name(name)).map(|c| c.dtype);
         let mut found: Vec<(usize, DataType)> = Vec::new();
 
         match stmt {
@@ -1305,7 +1340,13 @@ impl Database {
         r
     }
 
-    fn exec_delete(&mut self, tx: TxId, t: &mut Table, filter: Option<&Expr>) -> Result<QueryResult, DbError> {
+    fn exec_delete(
+        &mut self,
+        tx: TxId,
+        t: &mut Table,
+        filter: Option<&Expr>,
+        returning: &[SelectItem],
+    ) -> Result<QueryResult, DbError> {
         let filter = filter.map(|f| bind(f, &t.columns)).transpose()?;
         let mut slots = Vec::new();
         t.for_each_match(tx, filter.as_ref(), |s, _| {
@@ -1320,13 +1361,18 @@ impl Database {
             let old: Vec<&[Value]> = slots.iter().filter_map(|s| t.rows[*s].as_deref()).collect();
             self.fk_check_parent(tx, t, &old, &skip, None)?;
         }
+        let mut result = QueryResult::command(format!("DELETE {}", slots.len()));
+        if !returning.is_empty() {
+            let old: Vec<&[Value]> = slots.iter().filter_map(|s| t.rows[*s].as_deref()).collect();
+            returning_rows(&mut result, returning, &t.columns, &old)?;
+        }
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for &s in &slots {
             if t.tx_delete(tx, s) {
                 txn.touched.push((t.id, s));
             }
         }
-        Ok(QueryResult::command(format!("DELETE {}", slots.len())))
+        Ok(result)
     }
 
     fn exec_insert(
@@ -1335,6 +1381,7 @@ impl Database {
         t: &mut Table,
         columns: &Option<Vec<String>>,
         rows: &[Vec<Expr>],
+        on_conflict: Option<&OnConflict>,
         returning: &[SelectItem],
     ) -> Result<QueryResult, DbError> {
         let ncols = t.columns.len();
@@ -1360,6 +1407,7 @@ impl Database {
         let mut serial = t.next_serial;
         let mut batch_keys: HashSet<Key> = HashSet::new();
         let mut new_rows = Vec::with_capacity(rows.len());
+        let mut upserts: Vec<(usize, Vec<Value>)> = Vec::new();
         // nilai DEFAULT untuk kolom yang tidak disebut (volatile seperti now() dihitung sekali per statement)
         let mut defaults = vec![Value::Null; ncols];
         for (ci, c) in t.columns.iter().enumerate() {
@@ -1403,6 +1451,36 @@ impl Database {
                     ));
                 }
             }
+            if let Some(oc) = on_conflict {
+                match t.find_conflict(tx, &row, oc.target.as_deref(), &new_rows)? {
+                    Conflict::None => {}
+                    Conflict::Batch => {
+                        if matches!(oc.action, ConflictAction::Nothing) {
+                            continue;
+                        }
+                        return Err(DbError::new(
+                            "21000",
+                            "ON CONFLICT DO UPDATE tidak bisa mengubah baris yang sama dua kali dalam satu perintah",
+                        ));
+                    }
+                    Conflict::Existing(slot) => {
+                        if let ConflictAction::Update(assigns, cond) = &oc.action {
+                            if upserts.iter().any(|(s, _)| *s == slot) {
+                                return Err(DbError::new(
+                                    "21000",
+                                    "ON CONFLICT DO UPDATE tidak bisa mengubah baris yang sama dua kali dalam satu perintah",
+                                ));
+                            }
+                            let old = t.rows[slot].as_deref().unwrap();
+                            if let Some(new) = upsert_row(t, old, &row, assigns, cond.as_ref())? {
+                                Table::verify_checks(&checks, &new)?;
+                                upserts.push((slot, new));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             if let Some(pk) = t.pk {
                 let k = row[pk].key();
                 if let Some(&s) = t.pk_index.get(&k) {
@@ -1433,28 +1511,37 @@ impl Database {
                 self.fk_check_child(tx, t, &refs, None)?;
             }
         }
+        if !upserts.is_empty() {
+            let skip: HashSet<usize> = upserts.iter().map(|(s, _)| *s).collect();
+            let refs: Vec<&[Value]> = upserts.iter().map(|(_, r)| &r[..]).collect();
+            if let Some(pk) = t.pk {
+                let mut seen = HashSet::new();
+                for (s, r) in &upserts {
+                    let k = r[pk].key();
+                    if t.rows[*s].as_ref().map(|o| o[pk].key()) != Some(k.clone()) && t.pk_index.contains_key(&k) || !seen.insert(k) {
+                        return Err(DbError::new("23505", format!("duplikat primary key: {}", r[pk])));
+                    }
+                }
+            }
+            t.unique_check(tx, &refs, &skip, None)?;
+            if t.has_fk() {
+                self.fk_check_child(tx, t, &refs, None)?;
+            }
+        }
         // seperti sequence PostgreSQL: nilai SERIAL tidak dikembalikan saat ROLLBACK
         t.next_serial = serial;
 
-        let mut result = QueryResult::command(format!("INSERT 0 {}", new_rows.len()));
+        let mut result = QueryResult::command(format!("INSERT 0 {}", new_rows.len() + upserts.len()));
         if !returning.is_empty() {
-            let outs = expand_items(returning, &t.columns)?;
-            let mut out_rows = Vec::with_capacity(new_rows.len());
-            for r in &new_rows {
-                out_rows.push(
-                    outs.iter()
-                        .map(|(_, e)| eval(e, r))
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
-            }
-            result.columns = Some(
-                outs.iter()
-                    .map(|(n, e)| (n.clone(), expr_type(e, &t.columns)))
-                    .collect(),
-            );
-            result.rows = out_rows;
+            let all: Vec<&[Value]> = new_rows.iter().chain(upserts.iter().map(|(_, r)| r)).map(|r| &r[..]).collect();
+            returning_rows(&mut result, returning, &t.columns, &all)?;
         }
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
+        for (slot, new) in upserts {
+            if t.tx_update(tx, slot, new) {
+                txn.touched.push((t.id, slot));
+            }
+        }
         txn.touched.reserve(new_rows.len());
         for r in new_rows {
             let slot = t.tx_insert(tx, r);
@@ -1471,7 +1558,8 @@ impl Database {
         t: &mut Table,
         assignments: &[(String, Expr)],
         filter: Option<&Expr>,
-    ) -> Result<usize, DbError> {
+        returning: &[SelectItem],
+    ) -> Result<QueryResult, DbError> {
         let mut assigns = Vec::new();
         for (c, e) in assignments {
             let ci = t
@@ -1562,23 +1650,23 @@ impl Database {
                 }
             }
         }
-        let n = changes.len();
+        let mut result = QueryResult::command(format!("UPDATE {}", changes.len()));
+        if !returning.is_empty() {
+            let rows: Vec<&[Value]> = changes.iter().map(|(_, r)| &r[..]).collect();
+            returning_rows(&mut result, returning, &t.columns, &rows)?;
+        }
         let txn = self.txns.get_mut(&tx).expect("transaksi aktif");
         for (slot, new) in changes {
             if t.tx_update(tx, slot, new) {
                 txn.touched.push((t.id, slot));
             }
         }
-        Ok(n)
+        Ok(result)
     }
 
     // ------------------------------- SELECT -------------------------------
 
-    fn plan_select<'a>(&'a self, s: &Select) -> Result<SelectPlan<'a>, DbError> {
-        let table = match &s.from {
-            Some(n) => Some(self.table(n)?),
-            None => None,
-        };
+    fn plan_select<'a>(&self, s: &Select, table: Option<&'a Table>) -> Result<SelectPlan<'a>, DbError> {
         let cols = table.map(|t| &t.columns[..]).unwrap_or(NO_COLUMNS);
         let outputs = expand_items(&s.items, cols)?;
         let types = outputs.iter().map(|(_, e)| expr_type(e, cols)).collect();
@@ -1605,8 +1693,8 @@ impl Database {
         })
     }
 
-    fn run_select<'s>(&'s self, s: &Select, tx: TxId) -> Result<QueryResult, DbError> {
-        let plan = self.plan_select(s)?;
+    fn run_select_on(&self, s: &Select, tx: TxId, table: Option<&Table>) -> Result<QueryResult, DbError> {
+        let plan = self.plan_select(s, table)?;
         let cols = plan.table.map(|t| &t.columns[..]).unwrap_or(NO_COLUMNS);
         let limit = const_usize(s.limit.as_ref(), "LIMIT")?;
         let offset = const_usize(s.offset.as_ref(), "OFFSET")?.unwrap_or(0);
@@ -2033,7 +2121,20 @@ fn expand_items(items: &[SelectItem], cols: &[Column]) -> Result<Vec<(String, Ex
                     return Err(DbError::new("42601", "SELECT * butuh FROM"));
                 }
                 for (i, c) in cols.iter().enumerate() {
-                    outs.push((c.name.clone(), Expr::ColumnIdx(i)));
+                    outs.push((plain_name(&c.name).to_string(), Expr::ColumnIdx(i)));
+                }
+            }
+            SelectItem::QualifiedWildcard(q) => {
+                let prefix = format!("{}.", q);
+                let qualified = cols.iter().any(|c| c.name.contains('.'));
+                let before = outs.len();
+                for (i, c) in cols.iter().enumerate() {
+                    if !qualified || c.name.starts_with(&prefix) {
+                        outs.push((plain_name(&c.name).to_string(), Expr::ColumnIdx(i)));
+                    }
+                }
+                if outs.len() == before {
+                    return Err(DbError::new("42P01", format!("tabel \"{}\" tidak ada di FROM", q)));
                 }
             }
             SelectItem::Expr(e, alias) => {
@@ -2043,6 +2144,68 @@ fn expand_items(items: &[SelectItem], cols: &[Column]) -> Result<Vec<(String, Ex
         }
     }
     Ok(outs)
+}
+
+fn returning_rows(
+    result: &mut QueryResult,
+    returning: &[SelectItem],
+    cols: &[Column],
+    rows: &[&[Value]],
+) -> Result<(), DbError> {
+    let outs = expand_items(returning, cols)?;
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for r in rows {
+        out_rows.push(outs.iter().map(|(_, e)| eval(e, r)).collect::<Result<Vec<_>, _>>()?);
+    }
+    result.columns = Some(outs.iter().map(|(n, e)| (n.clone(), expr_type(e, cols))).collect());
+    result.rows = out_rows;
+    Ok(())
+}
+
+pub(crate) enum Conflict {
+    None,
+    /// bentrok dengan baris lain di perintah yang sama
+    Batch,
+    Existing(usize),
+}
+
+/// Hitung baris hasil ON CONFLICT DO UPDATE. None = kondisi WHERE tidak terpenuhi.
+fn upsert_row(
+    t: &Table,
+    old: &[Value],
+    excluded: &[Value],
+    assigns: &[(String, Expr)],
+    cond: Option<&Expr>,
+) -> Result<Option<Vec<Value>>, DbError> {
+    if assigns.is_empty() {
+        // REPLACE INTO: ganti seluruh kolom dengan baris baru
+        return Ok(Some(excluded.to_vec()));
+    }
+    let mut cols = t.columns.clone();
+    for c in &t.columns {
+        let mut x = c.clone();
+        x.name = format!("excluded.{}", c.name);
+        cols.push(x);
+    }
+    let mut both = old.to_vec();
+    both.extend_from_slice(excluded);
+    if let Some(c) = cond {
+        if eval(&bind(c, &cols)?, &both)?.truthy() != Some(true) {
+            return Ok(None);
+        }
+    }
+    let mut new = old.to_vec();
+    for (name, e) in assigns {
+        let ci = t.col_index(plain_name(name)).ok_or_else(|| ddl::col_err(name))?;
+        let v = eval(&bind(e, &cols)?, &both)?;
+        let v = coerce(v, t.columns[ci].dtype)
+            .map_err(|m| data_err(format!("{} (kolom \"{}\")", m, t.columns[ci].name)))?;
+        if t.columns[ci].not_null && v.is_null() {
+            return Err(DbError::new("23502", format!("kolom \"{}\" tidak boleh NULL", t.columns[ci].name)));
+        }
+        new[ci] = v;
+    }
+    Ok(Some(new))
 }
 
 fn const_usize(e: Option<&Expr>, what: &str) -> Result<Option<usize>, DbError> {
@@ -2143,6 +2306,81 @@ mod tests {
         }
         db.rollback(7);
         assert_eq!(qt(&mut db, "SELECT * FROM akun ORDER BY id"), vec![vec!["1", "5.00"], vec!["2", "5.00"]]);
+    }
+
+    #[test]
+    fn joins_and_subqueries() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE nasabah (id INT PRIMARY KEY, nama TEXT, kota TEXT)").unwrap();
+        db.run_sql("CREATE TABLE trx (id SERIAL PRIMARY KEY, nasabah_id INT, jumlah NUMERIC(12,2), jenis TEXT)").unwrap();
+        db.run_sql("INSERT INTO nasabah VALUES (1, 'andi', 'jkt'), (2, 'budi', 'bdg'), (3, 'cici', 'jkt')").unwrap();
+        db.run_sql("INSERT INTO trx (nasabah_id, jumlah, jenis) VALUES (1, 100, 'D'), (1, 50.5, 'K'), (2, 70, 'D'), (9, 1, 'D')").unwrap();
+        // INNER JOIN + GROUP BY + agregat dalam ekspresi
+        assert_eq!(
+            qt(&mut db, "SELECT n.nama, sum(CASE WHEN t.jenis = 'D' THEN t.jumlah ELSE -t.jumlah END) AS saldo FROM nasabah n JOIN trx t ON t.nasabah_id = n.id GROUP BY n.nama ORDER BY n.nama"),
+            vec![vec!["andi", "49.50"], vec!["budi", "70.00"]]
+        );
+        // LEFT JOIN: nasabah tanpa transaksi tetap muncul
+        assert_eq!(
+            qt(&mut db, "SELECT n.nama, count(t.id) FROM nasabah n LEFT JOIN trx t ON n.id = t.nasabah_id GROUP BY n.nama ORDER BY 1"),
+            vec![vec!["andi", "2"], vec!["budi", "1"], vec!["cici", "0"]]
+        );
+        // RIGHT JOIN: transaksi tanpa nasabah tetap muncul
+        assert_eq!(
+            qt(&mut db, "SELECT t.id, n.nama FROM nasabah n RIGHT JOIN trx t ON n.id = t.nasabah_id WHERE n.id IS NULL"),
+            vec![vec!["4", "NULL"]]
+        );
+        // FULL JOIN
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM nasabah n FULL JOIN trx t ON n.id = t.nasabah_id"), vec![vec!["5"]]);
+        // join koma + WHERE
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM nasabah n, trx t WHERE n.id = t.nasabah_id AND n.kota = 'jkt'"), vec![vec!["2"]]);
+        // USING + SELECT *
+        db.run_sql("CREATE TABLE kota (kota TEXT PRIMARY KEY, prov TEXT)").unwrap();
+        db.run_sql("INSERT INTO kota VALUES ('jkt', 'DKI'), ('bdg', 'Jabar')").unwrap();
+        assert_eq!(qt(&mut db, "SELECT n.nama, k.prov FROM nasabah n JOIN kota k USING (kota) WHERE n.id = 2"), vec![vec!["budi", "Jabar"]]);
+        // tiga tabel
+        assert_eq!(qt(&mut db, "SELECT k.prov, sum(t.jumlah) FROM trx t JOIN nasabah n ON n.id = t.nasabah_id JOIN kota k ON k.kota = n.kota GROUP BY k.prov ORDER BY 1"),
+            vec![vec!["DKI", "150.50"], vec!["Jabar", "70.00"]]);
+        // nama ambigu
+        assert_eq!(db.run_sql("SELECT id FROM nasabah n JOIN trx t ON n.id = t.nasabah_id").unwrap_err().code, "42702");
+        // subquery IN / EXISTS / skalar
+        assert_eq!(qt(&mut db, "SELECT nama FROM nasabah WHERE id IN (SELECT nasabah_id FROM trx WHERE jenis = 'D') ORDER BY nama"), vec![vec!["andi"], vec!["budi"]]);
+        assert_eq!(qt(&mut db, "SELECT nama FROM nasabah WHERE id NOT IN (SELECT nasabah_id FROM trx) ORDER BY nama"), vec![vec!["cici"]]);
+        assert_eq!(qt(&mut db, "SELECT (SELECT max(jumlah) FROM trx), EXISTS (SELECT 1 FROM trx WHERE jumlah > 1000)"), vec![vec!["100.00", "f"]]);
+        assert_eq!(qt(&mut db, "SELECT nama FROM nasabah WHERE id = (SELECT nasabah_id FROM trx WHERE jumlah = 70)"), vec![vec!["budi"]]);
+        // derived table + CTE
+        assert_eq!(qt(&mut db, "SELECT x.n FROM (SELECT nasabah_id, count(*) AS n FROM trx GROUP BY nasabah_id) x WHERE x.nasabah_id = 1"), vec![vec!["2"]]);
+        assert_eq!(qt(&mut db, "WITH tot AS (SELECT nasabah_id, sum(jumlah) AS s FROM trx GROUP BY nasabah_id) SELECT n.nama, tot.s FROM tot JOIN nasabah n ON n.id = tot.nasabah_id ORDER BY tot.s DESC LIMIT 1"), vec![vec!["andi", "150.50"]]);
+        // UNION / DISTINCT
+        assert_eq!(qt(&mut db, "SELECT kota FROM nasabah UNION SELECT kota FROM kota ORDER BY kota"), vec![vec!["bdg"], vec!["jkt"]]);
+        assert_eq!(qt(&mut db, "SELECT kota FROM nasabah UNION ALL SELECT kota FROM kota").len(), 5);
+        assert_eq!(qt(&mut db, "SELECT DISTINCT kota FROM nasabah ORDER BY kota"), vec![vec!["bdg"], vec!["jkt"]]);
+        assert_eq!(qt(&mut db, "SELECT count(DISTINCT kota), string_agg(nama, ',') FROM nasabah"), vec![vec!["2", "andi,budi,cici"]]);
+        // UPDATE/DELETE dengan subquery + RETURNING
+        assert_eq!(qt(&mut db, "UPDATE trx SET jumlah = jumlah * 2 WHERE nasabah_id IN (SELECT id FROM nasabah WHERE kota = 'bdg') RETURNING jumlah"), vec![vec!["140.00"]]);
+        assert_eq!(qt(&mut db, "DELETE FROM trx WHERE nasabah_id NOT IN (SELECT id FROM nasabah) RETURNING id"), vec![vec!["4"]]);
+        // INSERT ... SELECT
+        db.run_sql("CREATE TABLE arsip (id INT PRIMARY KEY, jumlah NUMERIC(12,2))").unwrap();
+        assert_eq!(db.run_sql("INSERT INTO arsip SELECT id, jumlah FROM trx WHERE jenis = 'D'").unwrap()[0].tag, "INSERT 0 2");
+    }
+
+    #[test]
+    fn upsert() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE stok (kode TEXT PRIMARY KEY, qty INT NOT NULL, nama TEXT UNIQUE)").unwrap();
+        db.run_sql("INSERT INTO stok VALUES ('A', 1, 'apel')").unwrap();
+        db.run_sql("INSERT INTO stok VALUES ('A', 5, 'apel') ON CONFLICT (kode) DO UPDATE SET qty = stok.qty + excluded.qty").unwrap();
+        assert_eq!(qt(&mut db, "SELECT qty FROM stok"), vec![vec!["6"]]);
+        db.run_sql("INSERT INTO stok VALUES ('A', 9, 'x') ON CONFLICT DO NOTHING").unwrap();
+        db.run_sql("INSERT INTO stok VALUES ('B', 2, 'apel') ON CONFLICT DO NOTHING").unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*), sum(qty) FROM stok"), vec![vec!["1", "6"]]);
+        db.run_sql("INSERT INTO stok (kode, qty, nama) VALUES ('A', 3, 'apel') ON DUPLICATE KEY UPDATE qty = qty + VALUES(qty)").unwrap();
+        assert_eq!(qt(&mut db, "SELECT qty FROM stok"), vec![vec!["9"]]);
+        db.run_sql("REPLACE INTO stok VALUES ('A', 1, 'anggur')").unwrap();
+        assert_eq!(qt(&mut db, "SELECT qty, nama FROM stok"), vec![vec!["1", "anggur"]]);
+        db.run_sql("INSERT IGNORE INTO stok VALUES ('A', 7, 'z'), ('C', 7, 'ceri')").unwrap();
+        assert_eq!(qt(&mut db, "SELECT kode FROM stok ORDER BY kode"), vec![vec!["A"], vec!["C"]]);
+        assert_eq!(qt(&mut db, "INSERT INTO stok VALUES ('C', 1, 'ceri') ON CONFLICT (kode) DO UPDATE SET qty = excluded.qty RETURNING qty"), vec![vec!["1"]]);
     }
 
     #[test]

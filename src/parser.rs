@@ -47,6 +47,25 @@ const RESERVED: &[&str] = &[
     "like",
     "null",
     "select",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "cross",
+    "outer",
+    "natural",
+    "using",
+    "intersect",
+    "except",
+    "window",
+    "fetch",
+    "for",
+    "then",
+    "when",
+    "else",
+    "end",
+    "into",
+    "lateral",
 ];
 
 struct Parser {
@@ -145,10 +164,10 @@ impl Parser {
             _ => return Err(format!("syntax error di dekat {}", self.peek_desc())),
         };
         match kw.as_str() {
-            "select" => Ok(Statement::Select(self.parse_select()?)),
+            "select" | "with" | "values" => Ok(Statement::Select(self.parse_select()?)),
             "create" => self.parse_create(),
             "drop" => self.parse_drop(),
-            "insert" => self.parse_insert(),
+            "insert" | "replace" => self.parse_insert(),
             "update" => self.parse_update(),
             "delete" => self.parse_delete(),
             "alter" => self.parse_alter(),
@@ -669,8 +688,12 @@ impl Parser {
     }
 
     fn parse_insert(&mut self) -> Result<Statement, String> {
-        self.expect_kw("insert")?;
-        self.expect_kw("into")?;
+        let replace = self.eat_kw("replace");
+        if !replace {
+            self.expect_kw("insert")?;
+        }
+        let ignore = self.eat_kw("ignore");
+        self.eat_kw("into");
         let table = self.parse_table_name()?;
         let columns = if self.eat(&Token::LParen) {
             let mut cols = vec![self.parse_ident()?];
@@ -683,29 +706,110 @@ impl Parser {
             None
         };
         let mut rows = Vec::new();
+        let mut select = None;
         if self.eat_kw("default") {
             self.expect_kw("values")?;
-            return Ok(Statement::Insert {
-                table,
-                columns: Some(vec![]),
-                rows: vec![vec![]],
-                returning: if self.eat_kw("returning") { self.parse_select_items()? } else { vec![] },
-            });
-        }
-        if !self.eat_kw("value") {
-            self.expect_kw("values")?;
-        }
-        loop {
-            self.expect(&Token::LParen)?;
-            let mut row = vec![self.parse_expr()?];
-            while self.eat(&Token::Comma) {
+            rows.push(vec![]);
+        } else if self.is_kw("select") || self.is_kw("with") || matches!(self.peek(), Some(Token::LParen)) {
+            select = Some(Box::new(self.parse_select()?));
+        } else if self.eat_kw("set") {
+            // MySQL: INSERT INTO t SET a = 1, b = 2
+            let mut cols = Vec::new();
+            let mut row = Vec::new();
+            loop {
+                cols.push(self.parse_ident()?);
+                self.expect(&Token::Eq)?;
                 row.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
             }
-            self.expect(&Token::RParen)?;
             rows.push(row);
-            if !self.eat(&Token::Comma) {
-                break;
+            return self.finish_insert(table, Some(cols), rows, None, replace, ignore);
+        } else {
+            if !self.eat_kw("value") {
+                self.expect_kw("values")?;
             }
+            loop {
+                self.expect(&Token::LParen)?;
+                let mut row = Vec::new();
+                if !matches!(self.peek(), Some(Token::RParen)) {
+                    row.push(self.parse_expr()?);
+                    while self.eat(&Token::Comma) {
+                        row.push(self.parse_expr()?);
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                rows.push(row);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        let columns = if columns.is_none() && rows.len() == 1 && rows[0].is_empty() { Some(vec![]) } else { columns };
+        self.finish_insert(table, columns, rows, select, replace, ignore)
+    }
+
+    fn finish_insert(
+        &mut self,
+        table: String,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Expr>>,
+        select: Option<Box<Select>>,
+        replace: bool,
+        ignore: bool,
+    ) -> Result<Statement, String> {
+        let mut on_conflict = if replace {
+            Some(OnConflict { target: None, action: ConflictAction::Update(vec![], None) })
+        } else if ignore {
+            Some(OnConflict { target: None, action: ConflictAction::Nothing })
+        } else {
+            None
+        };
+        if self.is_kw("on") && matches!(self.peek_at(1), Some(Token::Ident(w)) if w == "conflict") {
+            self.pos += 2;
+            let target = if self.eat(&Token::LParen) {
+                let c = self.parse_ident()?;
+                if self.eat(&Token::Comma) {
+                    return Err("ON CONFLICT multi-kolom belum didukung".into());
+                }
+                self.expect(&Token::RParen)?;
+                Some(c)
+            } else if self.eat_kw("on") {
+                self.expect_kw("constraint")?;
+                self.parse_ident()?;
+                None
+            } else {
+                None
+            };
+            self.expect_kw("do")?;
+            let action = if self.eat_kw("nothing") {
+                ConflictAction::Nothing
+            } else {
+                self.expect_kw("update")?;
+                self.expect_kw("set")?;
+                let assigns = self.parse_assignments()?;
+                let w = if self.eat_kw("where") { Some(self.parse_expr()?) } else { None };
+                ConflictAction::Update(assigns, w)
+            };
+            on_conflict = Some(OnConflict { target, action });
+        } else if self.is_kw("on") && matches!(self.peek_at(1), Some(Token::Ident(w)) if w == "duplicate") {
+            self.pos += 2;
+            self.expect_kw("key")?;
+            self.expect_kw("update")?;
+            let mut assigns = self.parse_assignments()?;
+            for (_, e) in &mut assigns {
+                e.rewrite(&mut |x| {
+                    if let Expr::Function(n, args) = x {
+                        if n == "values" && args.len() == 1 {
+                            if let Expr::Column(c) = &args[0] {
+                                *x = Expr::Column(format!("excluded.{}", c));
+                            }
+                        }
+                    }
+                });
+            }
+            on_conflict = Some(OnConflict { target: None, action: ConflictAction::Update(assigns, None) });
         }
         let returning = if self.eat_kw("returning") {
             self.parse_select_items()?
@@ -716,45 +820,70 @@ impl Parser {
             table,
             columns,
             rows,
+            select,
+            on_conflict,
             returning,
         })
+    }
+
+    fn parse_assignments(&mut self) -> Result<Vec<(String, Expr)>, String> {
+        let mut out = Vec::new();
+        loop {
+            let mut col = self.parse_ident()?;
+            while self.eat(&Token::Dot) {
+                col = self.parse_ident()?;
+            }
+            self.expect(&Token::Eq)?;
+            out.push((col, self.parse_expr()?));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn parse_update(&mut self) -> Result<Statement, String> {
         self.expect_kw("update")?;
         let table = self.parse_table_name()?;
+        self.skip_alias();
         self.expect_kw("set")?;
-        let mut assignments = Vec::new();
-        loop {
-            let col = self.parse_ident()?;
-            self.expect(&Token::Eq)?;
-            assignments.push((col, self.parse_expr()?));
-            if !self.eat(&Token::Comma) {
-                break;
-            }
-        }
+        let assignments = self.parse_assignments()?;
         let filter = if self.eat_kw("where") {
             Some(self.parse_expr()?)
         } else {
             None
         };
+        let returning = if self.eat_kw("returning") { self.parse_select_items()? } else { vec![] };
         Ok(Statement::Update {
             table,
             assignments,
             filter,
+            returning,
         })
+    }
+
+    fn skip_alias(&mut self) {
+        if self.eat_kw("as") {
+            self.next();
+        } else if let Some(Token::Ident(s)) = self.peek() {
+            if !RESERVED.contains(&s.as_str()) && s != "set" {
+                self.pos += 1;
+            }
+        }
     }
 
     fn parse_delete(&mut self) -> Result<Statement, String> {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
         let table = self.parse_table_name()?;
+        self.skip_alias();
         let filter = if self.eat_kw("where") {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        Ok(Statement::Delete { table, filter })
+        let returning = if self.eat_kw("returning") { self.parse_select_items()? } else { vec![] };
+        Ok(Statement::Delete { table, filter, returning })
     }
 
     fn parse_select_items(&mut self) -> Result<Vec<SelectItem>, String> {
@@ -762,6 +891,13 @@ impl Parser {
         loop {
             if self.eat(&Token::Star) {
                 items.push(SelectItem::Wildcard);
+            } else if matches!(self.peek(), Some(Token::Ident(_)) | Some(Token::QuotedIdent(_)))
+                && self.peek_at(1) == Some(&Token::Dot)
+                && self.peek_at(2) == Some(&Token::Star)
+            {
+                let q = self.parse_ident()?;
+                self.pos += 2;
+                items.push(SelectItem::QualifiedWildcard(q));
             } else {
                 let e = self.parse_expr()?;
                 let alias = if self.eat_kw("as") {
@@ -785,51 +921,51 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<Select, String> {
-        if self.eat(&Token::LParen) {
-            let s = self.parse_select()?;
-            self.expect(&Token::RParen)?;
-            return Ok(s);
-        }
-        self.expect_kw("select")?;
-        let items = self.parse_select_items()?;
-        let from = if self.eat_kw("from") {
-            let t = self.parse_table_name()?;
-            // alias tabel (FROM users u) diterima tapi diabaikan
-            if self.eat_kw("as") {
-                self.parse_ident()?;
-            } else if let Some(Token::Ident(s)) = self.peek() {
-                if !RESERVED.contains(&s.as_str()) {
-                    self.pos += 1;
-                }
-            }
-            if self.is_kw("join") || self.is_kw("inner") || self.is_kw("left") {
-                return Err("JOIN belum didukung (direncanakan di tahap 3)".into());
-            }
-            Some(t)
-        } else {
-            None
-        };
-        let filter = if self.eat_kw("where") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        let mut group_by = Vec::new();
-        if self.eat_kw("group") {
-            self.expect_kw("by")?;
+        // WITH cte AS (SELECT ...), ...
+        let mut ctes = Vec::new();
+        if self.eat_kw("with") {
+            self.eat_kw("recursive");
             loop {
-                group_by.push(self.parse_expr()?);
+                let name = self.parse_ident()?;
+                if matches!(self.peek(), Some(Token::LParen)) {
+                    return Err("daftar kolom pada WITH belum didukung; pakai alias di SELECT".into());
+                }
+                self.expect_kw("as")?;
+                self.eat_kw("materialized");
+                self.expect(&Token::LParen)?;
+                let q = self.parse_select()?;
+                self.expect(&Token::RParen)?;
+                ctes.push((name, q));
                 if !self.eat(&Token::Comma) {
                     break;
                 }
             }
         }
-        let having = if self.eat_kw("having") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        let mut order_by = Vec::new();
+        let mut sel = self.parse_select_core()?;
+        // UNION / INTERSECT / EXCEPT
+        loop {
+            let op = if self.eat_kw("union") {
+                SetOp::Union
+            } else if self.eat_kw("intersect") {
+                SetOp::Intersect
+            } else if self.eat_kw("except") || self.eat_kw("minus") {
+                SetOp::Except
+            } else {
+                break;
+            };
+            let all = self.eat_kw("all");
+            if !all {
+                self.eat_kw("distinct");
+            }
+            let rhs = self.parse_select_core()?;
+            sel.set_ops.push((op, all, rhs));
+        }
+        self.parse_order_limit(&mut sel)?;
+        sel.ctes = ctes;
+        Ok(sel)
+    }
+
+    fn parse_order_limit(&mut self, sel: &mut Select) -> Result<(), String> {
         if self.eat_kw("order") {
             self.expect_kw("by")?;
             loop {
@@ -840,37 +976,216 @@ impl Parser {
                     self.eat_kw("asc");
                     false
                 };
-                order_by.push(OrderItem { expr, desc });
+                if self.eat_kw("nulls") {
+                    if !self.eat_kw("last") {
+                        self.expect_kw("first")?;
+                    }
+                }
+                sel.order_by.push(OrderItem { expr, desc });
                 if !self.eat(&Token::Comma) {
                     break;
                 }
             }
         }
-        let mut limit = None;
-        let mut offset = None;
         loop {
             if self.eat_kw("limit") {
                 if self.eat_kw("all") {
                     continue;
                 }
-                limit = Some(self.parse_expr()?);
+                let first = self.parse_expr()?;
+                if self.eat(&Token::Comma) {
+                    // MySQL: LIMIT offset, jumlah
+                    sel.offset = Some(first);
+                    sel.limit = Some(self.parse_expr()?);
+                } else {
+                    sel.limit = Some(first);
+                }
             } else if self.eat_kw("offset") {
-                offset = Some(self.parse_expr()?);
-                self.eat_kw("rows");
+                sel.offset = Some(self.parse_expr()?);
+                if !self.eat_kw("rows") {
+                    self.eat_kw("row");
+                }
+            } else if self.eat_kw("fetch") {
+                // FETCH FIRST n ROWS ONLY
+                if !self.eat_kw("first") {
+                    self.expect_kw("next")?;
+                }
+                sel.limit = Some(if self.is_kw("row") || self.is_kw("rows") {
+                    Expr::Literal(Value::Int(1))
+                } else {
+                    self.parse_expr()?
+                });
+                if !self.eat_kw("rows") {
+                    self.eat_kw("row");
+                }
+                self.expect_kw("only")?;
+            } else if self.eat_kw("for") {
+                // FOR UPDATE / FOR SHARE: penguncian baris terjadi otomatis saat menulis
+                while let Some(Token::Ident(w)) = self.peek() {
+                    if matches!(w.as_str(), "update" | "share" | "no" | "key" | "nowait" | "skip" | "locked" | "of") {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
             } else {
                 break;
             }
         }
-        Ok(Select {
-            items,
-            from,
-            filter,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok(())
+    }
+
+    fn parse_table_ref(&mut self) -> Result<TableRef, String> {
+        let (name, subquery) = if self.eat(&Token::LParen) {
+            let q = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            (String::new(), Some(Box::new(q)))
+        } else {
+            (self.parse_table_name()?, None)
+        };
+        let alias = if self.eat_kw("as") {
+            Some(self.parse_ident()?)
+        } else {
+            match self.peek() {
+                Some(Token::Ident(s)) if !RESERVED.contains(&s.as_str()) => Some(self.parse_ident()?),
+                Some(Token::QuotedIdent(_)) => Some(self.parse_ident()?),
+                _ => None,
+            }
+        };
+        if subquery.is_some() && alias.is_none() {
+            return Err("subquery di FROM harus punya alias".into());
+        }
+        let name = if subquery.is_some() { alias.clone().unwrap() } else { name };
+        Ok(TableRef { name, alias, subquery })
+    }
+
+    fn parse_select_core(&mut self) -> Result<Select, String> {
+        if self.eat(&Token::LParen) {
+            let s = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            return Ok(s);
+        }
+        if self.eat_kw("values") {
+            // VALUES (1,'a'), (2,'b')  ->  SELECT ... UNION ALL SELECT ...
+            let mut rows = Vec::new();
+            loop {
+                self.expect(&Token::LParen)?;
+                let mut r = vec![self.parse_expr()?];
+                while self.eat(&Token::Comma) {
+                    r.push(self.parse_expr()?);
+                }
+                self.expect(&Token::RParen)?;
+                rows.push(r);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            let mk = |r: Vec<Expr>| {
+                let mut s = empty_select();
+                s.items = r
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| SelectItem::Expr(e, Some(format!("column{}", i + 1))))
+                    .collect();
+                s
+            };
+            let mut it = rows.into_iter();
+            let mut first = mk(it.next().unwrap());
+            for r in it {
+                first.set_ops.push((SetOp::Union, true, mk(r)));
+            }
+            return Ok(first);
+        }
+        self.expect_kw("select")?;
+        let mut sel = empty_select();
+        if self.eat_kw("distinct") {
+            if self.eat_kw("on") {
+                return Err("DISTINCT ON belum didukung".into());
+            }
+            sel.distinct = true;
+        } else {
+            self.eat_kw("all");
+        }
+        sel.items = self.parse_select_items()?;
+        if self.eat_kw("into") {
+            return Err("SELECT INTO belum didukung; pakai CREATE TABLE lalu INSERT ... SELECT".into());
+        }
+        if self.eat_kw("from") {
+            let first = self.parse_table_ref()?;
+            sel.from = Some(first.name.clone());
+            sel.from_ref = Some(first);
+            loop {
+                let kind = if self.eat(&Token::Comma) {
+                    JoinKind::Cross
+                } else if self.eat_kw("cross") {
+                    self.expect_kw("join")?;
+                    JoinKind::Cross
+                } else if self.eat_kw("join") {
+                    JoinKind::Inner
+                } else if self.eat_kw("inner") {
+                    self.expect_kw("join")?;
+                    JoinKind::Inner
+                } else if self.is_kw("left") || self.is_kw("right") || self.is_kw("full") {
+                    let k = match self.next() {
+                        Some(Token::Ident(w)) if w == "left" => JoinKind::Left,
+                        Some(Token::Ident(w)) if w == "right" => JoinKind::Right,
+                        _ => JoinKind::Full,
+                    };
+                    self.eat_kw("outer");
+                    self.expect_kw("join")?;
+                    k
+                } else if self.is_kw("natural") {
+                    return Err("NATURAL JOIN belum didukung; pakai JOIN ... ON".into());
+                } else {
+                    break;
+                };
+                let table = self.parse_table_ref()?;
+                let on = if kind == JoinKind::Cross {
+                    None
+                } else if self.eat_kw("on") {
+                    Some(self.parse_expr()?)
+                } else if self.eat_kw("using") {
+                    let cols = self.parse_ident_list()?;
+                    let left = sel.from_ref.as_ref().unwrap().visible_name().to_string();
+                    let right = table.visible_name().to_string();
+                    let mut cond: Option<Expr> = None;
+                    for c in cols {
+                        let eq = Expr::Binary(
+                            Box::new(Expr::Column(format!("{}.{}", left, c))),
+                            BinOp::Eq,
+                            Box::new(Expr::Column(format!("{}.{}", right, c))),
+                        );
+                        cond = Some(match cond {
+                            None => eq,
+                            Some(p) => Expr::Binary(Box::new(p), BinOp::And, Box::new(eq)),
+                        });
+                    }
+                    cond
+                } else {
+                    return Err("JOIN butuh ON atau USING".into());
+                };
+                sel.joins.push(Join { kind, table, on });
+            }
+            if sel.joins.is_empty() && sel.from_ref.as_ref().map_or(false, |r| r.subquery.is_none() && r.alias.is_none()) {
+                sel.from_ref = None;
+            }
+        }
+        if self.eat_kw("where") {
+            sel.filter = Some(self.parse_expr()?);
+        }
+        if self.eat_kw("group") {
+            self.expect_kw("by")?;
+            loop {
+                sel.group_by.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if self.eat_kw("having") {
+            sel.having = Some(self.parse_expr()?);
+        }
+        Ok(sel)
     }
 
     // ---------------- ekspresi (urut dari prioritas terendah) ----------------
@@ -923,6 +1238,24 @@ impl Parser {
         }
         if self.eat_kw("is") {
             let neg = self.eat_kw("not");
+            if self.eat_kw("true") || self.eat_kw("false") {
+                let want = matches!(&self.tokens[self.pos - 1], Token::Ident(w) if w == "true");
+                // x IS TRUE  ==  coalesce(x = true, false)
+                let e = Expr::Function(
+                    "coalesce".into(),
+                    vec![
+                        Expr::Binary(Box::new(l), BinOp::Eq, Box::new(Expr::Literal(Value::Bool(want)))),
+                        Expr::Literal(Value::Bool(false)),
+                    ],
+                );
+                return Ok(if neg { Expr::Not(Box::new(e)) } else { e });
+            }
+            if self.eat_kw("distinct") {
+                self.expect_kw("from")?;
+                let r = self.parse_add()?;
+                let e = Expr::Function("__distinct_from".into(), vec![l, r]);
+                return Ok(if neg { Expr::Not(Box::new(e)) } else { e });
+            }
             self.expect_kw("null")?;
             return Ok(Expr::IsNull(Box::new(l), neg));
         }
@@ -936,6 +1269,11 @@ impl Parser {
         };
         if self.eat_kw("in") {
             self.expect(&Token::LParen)?;
+            if self.is_kw("select") || self.is_kw("with") {
+                let q = self.parse_select()?;
+                self.expect(&Token::RParen)?;
+                return Ok(Expr::InSubquery(Box::new(l), Box::new(q), neg));
+            }
             let mut list = vec![self.parse_expr()?];
             while self.eat(&Token::Comma) {
                 list.push(self.parse_expr()?);
@@ -1044,7 +1382,15 @@ impl Parser {
             Some(Token::Str(s)) => Ok(Expr::Literal(Value::Text(s))),
             Some(Token::Param(n)) => Ok(Expr::Param(n)),
             Some(Token::LParen) => {
+                if self.is_kw("select") || self.is_kw("with") || self.is_kw("values") {
+                    let q = self.parse_select()?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Subquery(Box::new(q)));
+                }
                 let e = self.parse_expr()?;
+                if self.eat(&Token::Comma) {
+                    return Err("row value (a, b) belum didukung".into());
+                }
                 self.expect(&Token::RParen)?;
                 Ok(e)
             }
@@ -1090,6 +1436,28 @@ impl Parser {
                 {
                     Ok(Expr::Function(s, vec![]))
                 }
+                "case" => {
+                    let operand = if self.is_kw("when") { None } else { Some(Box::new(self.parse_expr()?)) };
+                    let mut whens = Vec::new();
+                    while self.eat_kw("when") {
+                        let w = self.parse_expr()?;
+                        self.expect_kw("then")?;
+                        let t = self.parse_expr()?;
+                        whens.push((w, t));
+                    }
+                    if whens.is_empty() {
+                        return Err("CASE butuh minimal satu WHEN".into());
+                    }
+                    let els = if self.eat_kw("else") { Some(Box::new(self.parse_expr()?)) } else { None };
+                    self.expect_kw("end")?;
+                    Ok(Expr::Case(operand, whens, els))
+                }
+                "exists" if self.peek() == Some(&Token::LParen) => {
+                    self.pos += 1;
+                    let q = self.parse_select()?;
+                    self.expect(&Token::RParen)?;
+                    Ok(Expr::Exists(Box::new(q), false))
+                }
                 "extract" if self.peek() == Some(&Token::LParen) => {
                     // EXTRACT(field FROM expr)
                     self.pos += 1;
@@ -1116,6 +1484,49 @@ impl Parser {
                         self.expect(&Token::RParen)?;
                         return Ok(Expr::CountStar);
                     }
+                    if crate::ast::is_aggregate_name(&s) && self.eat_kw("distinct") {
+                        let e = self.parse_expr()?;
+                        self.expect(&Token::RParen)?;
+                        return Ok(Expr::Function(format!("{}_distinct", s), vec![e]));
+                    }
+                    if (s == "trim" || s == "btrim") && (self.is_kw("both") || self.is_kw("leading") || self.is_kw("trailing")) {
+                        let mode = match self.next() { Some(Token::Ident(m)) => m, _ => unreachable!() };
+                        let chars = if self.is_kw("from") { None } else { Some(self.parse_expr()?) };
+                        self.expect_kw("from")?;
+                        let e = self.parse_expr()?;
+                        self.expect(&Token::RParen)?;
+                        let f = match mode.as_str() { "leading" => "ltrim", "trailing" => "rtrim", _ => "btrim" };
+                        let mut args = vec![e];
+                        args.extend(chars);
+                        return Ok(Expr::Function(f.into(), args));
+                    }
+                    if s == "substring" && !matches!(self.peek(), Some(Token::RParen)) {
+                        // SUBSTRING(x FROM a FOR b)
+                        let save = self.pos;
+                        let e = self.parse_expr()?;
+                        if self.eat_kw("from") {
+                            let a = self.parse_expr()?;
+                            let mut args = vec![e, a];
+                            if self.eat_kw("for") {
+                                args.push(self.parse_expr()?);
+                            }
+                            self.expect(&Token::RParen)?;
+                            return Ok(Expr::Function(s, args));
+                        }
+                        self.pos = save;
+                    }
+                    if s == "position" {
+                        // POSITION(sub IN str)
+                        let save = self.pos;
+                        if let Ok(sub) = self.parse_add() {
+                            if self.eat_kw("in") {
+                                let st = self.parse_expr()?;
+                                self.expect(&Token::RParen)?;
+                                return Ok(Expr::Function("strpos".into(), vec![st, sub]));
+                            }
+                        }
+                        self.pos = save;
+                    }
                     let mut args = Vec::new();
                     if !self.eat(&Token::RParen) {
                         loop {
@@ -1141,12 +1552,18 @@ impl Parser {
     }
 
     /// Kolom, mendukung "tabel.kolom" (prefix tabel diabaikan).
+    /// Kolom, boleh berkualifikasi "tabel.kolom" (prefix schema dibuang).
     fn finish_column(&mut self, first: String) -> Result<Expr, String> {
-        let mut name = first;
+        let mut parts = vec![first];
         while self.eat(&Token::Dot) {
-            name = self.parse_ident()?;
+            parts.push(self.parse_ident()?);
         }
-        Ok(Expr::Column(name))
+        let n = parts.len();
+        Ok(Expr::Column(if n >= 2 {
+            format!("{}.{}", parts[n - 2], parts[n - 1])
+        } else {
+            parts.pop().unwrap()
+        }))
     }
 }
 
@@ -1181,4 +1598,22 @@ fn find_col<'a>(cols: &'a mut [ColumnDef], name: &str) -> Result<&'a mut ColumnD
     cols.iter_mut()
         .find(|c| c.name == name)
         .ok_or_else(|| format!("kolom \"{}\" tidak ada", name))
+}
+
+pub fn empty_select() -> Select {
+    Select {
+        distinct: false,
+        items: Vec::new(),
+        from: None,
+        from_ref: None,
+        joins: Vec::new(),
+        ctes: Vec::new(),
+        set_ops: Vec::new(),
+        filter: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    }
 }
