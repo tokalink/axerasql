@@ -13,6 +13,8 @@ pub const FREE: u8 = 255;
 pub const MAX_SCALE: u8 = 30;
 
 #[derive(Clone, Copy, Debug)]
+// align 8 (bukan 16) agar `Value` tetap 32 byte: penting untuk kecepatan scan.
+#[repr(C, packed(8))]
 pub struct Dec {
     pub m: i128,
     pub s: u8,

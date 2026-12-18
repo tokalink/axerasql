@@ -1183,6 +1183,7 @@ impl Acc {
         }
     }
 
+    #[inline]
     pub(crate) fn update(&mut self, kind: AggKind, v: Option<&Value>) -> Result<(), DbError> {
         let v = match (kind, v) {
             (AggKind::CountStar, _) => {
@@ -1226,7 +1227,22 @@ impl Acc {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn add_sum(&mut self, v: &Value) -> Result<(), DbError> {
+        // jalur cepat tanpa membuang/alokasi ulang Value
+        match (&mut self.sum, v) {
+            (Value::Float(a), Value::Float(b)) => {
+                *a += *b;
+                return Ok(());
+            }
+            (Value::Int(a), Value::Int(b)) => {
+                if let Some(s) = a.checked_add(*b) {
+                    *a = s;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
         self.sum = match (&self.sum, v) {
             (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
                 Some(s) => Value::Int(s),

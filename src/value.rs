@@ -378,7 +378,21 @@ fn special_ts(s: &str) -> Option<i64> {
 }
 
 /// Bandingkan dua nilai. None jika salah satu NULL atau tidak bisa dibandingkan.
+/// Jalur cepat untuk tipe umum di-inline (dipanggil per baris saat scan).
+#[inline(always)]
 pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
+        (Value::Text(x), Value::Text(y)) => Some(x.as_str().cmp(y.as_str())),
+        _ => compare_slow(a, b),
+    }
+}
+
+#[inline(never)]
+fn compare_slow(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => None,
         (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
