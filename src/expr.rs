@@ -1154,9 +1154,9 @@ pub(crate) enum OutSpec {
 
 #[derive(Clone)]
 pub(crate) struct Acc {
-    count: i64,
-    sum: Value,
-    best: Value,
+    pub(crate) count: i64,
+    pub(crate) sum: Value,
+    pub(crate) best: Value,
     /// nilai unik (COUNT/SUM/AVG DISTINCT)
     set: Option<Box<HashMap<Key, Value>>>,
     /// potongan teks untuk string_agg / group_concat
@@ -1407,7 +1407,7 @@ pub(crate) struct AggCtx<'a> {
 
 /// Hasil agregasi sebagian (per thread), nanti digabung.
 pub(crate) struct Partial {
-    index: HashMap<Key, usize>,
+    pub(crate) index: HashMap<Key, usize>,
     multi_index: HashMap<Vec<Key>, usize>,
     pub(crate) groups: Vec<(Vec<Value>, Vec<Acc>)>,
 }

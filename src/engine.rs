@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod ddl;
+mod fast;
 mod query;
 mod users;
 pub use users::User;
@@ -548,6 +549,8 @@ impl Table {
         };
         let chunk = n.div_ceil(threads).max(1);
         let slots_ref = slots.as_deref();
+        let pred = filter.map(|f| fast::Pred::compile(f, &self.columns));
+        let pred = pred.as_ref();
         let run = |start: usize, end: usize| -> Result<P, DbError> {
             let mut p = init();
             for i in start..end {
@@ -558,8 +561,8 @@ impl Table {
                 let Some(row) = self.visible(slot, tx) else {
                     continue;
                 };
-                if let Some(f) = filter {
-                    if eval_cow(f, row)?.truthy() != Some(true) {
+                if let Some(f) = pred {
+                    if !f.test(row)? {
                         continue;
                     }
                 }
@@ -593,10 +596,11 @@ impl Table {
         filter: Option<&Expr>,
         mut f: impl FnMut(usize, &'a [Value]) -> Result<bool, DbError>,
     ) -> Result<(), DbError> {
+        let pred = filter.map(|f| fast::Pred::compile(f, &self.columns));
         let check = |row: &[Value]| -> Result<bool, DbError> {
-            match filter {
+            match &pred {
                 None => Ok(true),
-                Some(e) => Ok(eval_cow(e, row)?.truthy() == Some(true)),
+                Some(p) => p.test(row),
             }
         };
         match self.choose_access(filter) {
@@ -2140,6 +2144,20 @@ impl Database {
             group_exprs: &group_exprs,
         };
         let mut total = Partial::new(&ctx);
+        // Kernel agregasi cepat: agregat sederhana atas kolom, GROUP BY <= 1 kolom.
+        let gcol = match group_exprs.as_slice() {
+            [] => Some(None),
+            [Expr::ColumnIdx(c)] if *c < ncols => Some(Some(*c)),
+            _ => None,
+        };
+        let fspecs = fast::fast_specs(&specs, ncols);
+        if let (Some(t), Some(g), Some(fs)) = (plan.table, gcol, &fspecs) {
+            match fast::fast_aggregate(t, tx, plan.filter.as_ref(), fs, g, &ctx) {
+                Ok(p) => return self.finish_aggregate(p, &specs, &outs, having.as_ref(), ncols),
+                Err(e) if fast::is_fallback(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
         match plan.table {
             Some(t) => {
                 // Scan paralel: data dibagi per core, tiap thread agregasi sendiri lalu digabung.
@@ -2164,6 +2182,17 @@ impl Database {
             }
         }
 
+        self.finish_aggregate(total, &specs, &outs, having.as_ref(), ncols)
+    }
+
+    fn finish_aggregate(
+        &self,
+        total: Partial,
+        specs: &[OutSpec],
+        outs: &[Expr],
+        having: Option<&Expr>,
+        ncols: usize,
+    ) -> Result<Vec<Vec<Value>>, DbError> {
         let mut out = Vec::with_capacity(total.groups.len());
         let mut base: Vec<Value> = Vec::with_capacity(ncols + specs.len());
         for (first, accs) in &total.groups {
@@ -2176,13 +2205,13 @@ impl Database {
                     OutSpec::Plain(_) => Value::Null,
                 });
             }
-            if let Some(h) = &having {
+            if let Some(h) = having {
                 if eval_cow(h, &base)?.truthy() != Some(true) {
                     continue;
                 }
             }
             let mut row = Vec::with_capacity(outs.len());
-            for e in &outs {
+            for e in outs {
                 row.push(eval(e, &base)?);
             }
             out.push(row);
@@ -2919,5 +2948,39 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_paths_match_generic() {
+        let mut db = Database::in_memory();
+        db.run_sql("CREATE TABLE f (id INT PRIMARY KEY, g INT, k TEXT, x DOUBLE PRECISION, d DECIMAL(12,2), i BIGINT, t DATE)").unwrap();
+        let ks = ["a", "b", "c"];
+        for s in (0..150_000).step_by(1000) {
+            let v: Vec<String> = (s..s + 1000)
+                .map(|n| {
+                    let g = if n % 7 == 0 { "NULL".to_string() } else { (n % 50).to_string() };
+                    let x = if n % 11 == 0 { "NULL".to_string() } else { format!("{}.5", n % 13) };
+                    format!("({n},{g},'{}',{x},{}.{:02},{},'2024-01-{:02}')", ks[n % 3], n % 100, n % 100, n * 1_000_000_000_000, n % 28 + 1)
+                })
+                .collect();
+            db.run_sql(&format!("INSERT INTO f VALUES {}", v.join(","))).unwrap();
+        }
+        let pairs = [
+            ("SELECT sum(x), avg(x), count(x), count(*), min(x), max(x) FROM f",
+             "SELECT sum(x*1), avg(x*1), count(x*1), count(1), min(x*1), max(x*1) FROM f"),
+            ("SELECT sum(d), avg(d), min(d), max(d) FROM f", "SELECT sum(d*1), avg(d*1), min(d*1), max(d*1) FROM f"),
+            ("SELECT sum(i), min(k), max(k), min(t), max(t) FROM f", "SELECT sum(i*1), min(k||''), max(k||''), min(t+0), max(t+0) FROM f"),
+            ("SELECT g, count(*), sum(d), max(x) FROM f GROUP BY g ORDER BY g", "SELECT g, count(1), sum(d*1), max(x*1) FROM f GROUP BY g+0 ORDER BY g"),
+            ("SELECT k, sum(x) FROM f WHERE t >= '2024-01-15' AND x > 3 GROUP BY k ORDER BY k",
+             "SELECT k, sum(x*1) FROM f WHERE t+0 >= '2024-01-15' AND x*1 > 3 GROUP BY k||'' ORDER BY k"),
+            ("SELECT count(*) FROM f WHERE g IS NULL OR d < 5", "SELECT count(1) FROM f WHERE (g+0) IS NULL OR d*1 < 5"),
+            ("SELECT count(*) FROM f WHERE 10 > g", "SELECT count(1) FROM f WHERE 10 > g+0"),
+            ("SELECT sum(x) FROM f WHERE id < 0", "SELECT sum(x*1) FROM f WHERE id+0 < 0"),
+        ];
+        for (a, b) in pairs {
+            let (ra, rb) = (qt(&mut db, a), qt(&mut db, b));
+            assert_eq!(ra, rb, "{a}");
+            assert!(!ra.is_empty());
+        }
     }
 }

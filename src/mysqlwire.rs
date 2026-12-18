@@ -126,6 +126,7 @@ fn sysvars() -> Vec<(&'static str, Value)> {
         ("net_read_timeout", Value::Int(30)),
         ("net_write_timeout", Value::Int(60)),
         ("performance_schema", t("OFF")),
+        ("socket", t("")),
         ("port", Value::Int(3306)),
         ("protocol_version", Value::Int(10)),
         ("query_cache_size", Value::Int(0)),
