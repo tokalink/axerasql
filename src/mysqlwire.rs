@@ -912,18 +912,20 @@ impl MyConn {
             "tables" => {
                 let col = format!("Tables_in_{}", db);
                 let views_only = toks_compact(toks).contains("table_type='view'");
+                let no_views = toks_compact(toks).contains("table_type!='view'") || toks_compact(toks).contains("table_type='base table'");
                 let dbr = self.sess.shared.read();
-                let mut names: Vec<String> = dbr.all_tables().iter().map(|t| t.name.clone()).collect();
+                let mut names: Vec<(String, bool)> = dbr.all_tables().iter().map(|t| (t.name.clone(), false)).collect();
+                names.extend(dbr.view_names().into_iter().map(|v| (v, true)));
                 drop(dbr);
                 names.sort();
                 let rows = names
                     .into_iter()
-                    .filter(|_| !views_only)
-                    .filter(|n| like.as_ref().map_or(true, |p| like_ci(n, p)))
-                    .filter(|n| where_vals.is_empty() || where_vals.iter().any(|w| w.eq_ignore_ascii_case(n)) || toks_compact(toks).contains("table_type"))
-                    .map(|n| {
+                    .filter(|(_, v)| if views_only { *v } else { !(no_views && *v) })
+                    .filter(|(n, _)| like.as_ref().map_or(true, |p| like_ci(n, p)))
+                    .filter(|(n, _)| where_vals.is_empty() || where_vals.iter().any(|w| w.eq_ignore_ascii_case(n)) || toks_compact(toks).contains("table_type"))
+                    .map(|(n, v)| {
                         if full {
-                            vec![Value::Text(n), text("BASE TABLE")]
+                            vec![Value::Text(n), text(if v { "VIEW" } else { "BASE TABLE" })]
                         } else {
                             vec![Value::Text(n)]
                         }
@@ -946,6 +948,19 @@ impl MyConn {
             "create" => {
                 let kind = words.get(i + 1).cloned().unwrap_or_default();
                 match kind.as_str() {
+                    "table" | "view" if self.sess.shared.read().view_sql(&last_part(toks, i + 2).unwrap_or_default()).is_some() => {
+                        let t = last_part(toks, i + 2).unwrap_or_default();
+                        let q = self.sess.shared.read().view_sql(&t).unwrap_or_default();
+                        result(
+                            tcols(&["View", "Create View", "character_set_client", "collation_connection"]),
+                            vec![vec![
+                                Value::Text(t.clone()),
+                                Value::Text(format!("CREATE VIEW `{}` AS {}", t, backticks(&q))),
+                                text("utf8mb4"),
+                                text("utf8mb4_general_ci"),
+                            ]],
+                        )
+                    }
                     "table" => {
                         let t = last_part(toks, i + 2).unwrap_or_default();
                         let dbr = self.sess.shared.read();
@@ -1600,6 +1615,19 @@ fn build_info_schema(m: &mut Database, db: &Database, schema: &str) {
             }
         }
     }
+    let mut vrows = vec![];
+    for v in db.view_names() {
+        trows.push(vec![
+            t("def"), s(), t(&v), t("VIEW"), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null,
+            Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null,
+            Value::Null, t("VIEW"),
+        ]);
+        vrows.push(vec![
+            t("def"), s(), t(&v), Value::Text(backticks(&db.view_sql(&v).unwrap_or_default())), t("NONE"), t("NO"), t("root@%"),
+            t("DEFINER"), t("utf8mb4"), t("utf8mb4_general_ci"),
+        ]);
+    }
+    put(m, "views", vrows);
     put(m, "tables", trows);
     put(m, "columns", crows);
     put(m, "statistics", srows);
@@ -2084,6 +2112,23 @@ fn mysql_ddl(t: &crate::engine::Table) -> String {
         lines.join(",\n"),
         ai
     )
+}
+
+/// Ganti "ident" gaya PostgreSQL menjadi `ident` gaya MySQL (di luar string '...').
+fn backticks(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut in_str = false;
+    for c in sql.chars() {
+        match c {
+            '\'' => {
+                in_str = !in_str;
+                out.push(c);
+            }
+            '"' if !in_str => out.push('`'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn like_ci(s: &str, pat: &str) -> bool {

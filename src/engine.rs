@@ -693,6 +693,8 @@ fn has_virtual(e: &Expr, ncols: usize) -> bool {
 
 /// Catatan undo untuk DDL di dalam transaksi.
 enum Undo {
+    /// (nama view, definisi sebelumnya)
+    View(String, Option<ViewDef>),
     CreateTable(u64, String),
     DropTable(Table),
     CreateIndex { table: String, name: String },
@@ -736,6 +738,14 @@ pub struct Database {
     auto_flush: bool,
     users: HashMap<String, User>,
     auth_epoch: u64,
+    views: HashMap<String, ViewDef>,
+    view_seq: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct ViewDef {
+    pub(crate) query: Select,
+    seq: u64,
 }
 
 const NO_COLUMNS: &[Column] = &[];
@@ -763,6 +773,8 @@ impl Database {
             next_table_id: 1,
             users: HashMap::new(),
             auth_epoch: 1,
+            views: HashMap::new(),
+            view_seq: 0,
             last_commit_seq: 0,
             auto_flush: true,
         }
@@ -1042,6 +1054,14 @@ impl Database {
                     self.users = u;
                     self.auth_epoch += 1;
                 }
+                Undo::View(name, old) => match old {
+                    Some(v) => {
+                        self.views.insert(name, v);
+                    }
+                    None => {
+                        self.views.remove(&name);
+                    }
+                },
             }
         }
     }
@@ -1135,6 +1155,12 @@ impl Database {
             | Statement::Grant { .. } => self.exec_user_stmt(tx, stmt),
             Statement::Truncate(name) => self.truncate(tx, stmt, name),
             Statement::AlterTable { table, action } => self.alter_table(tx, stmt, table, action),
+            Statement::CreateView { .. } => self.create_view(tx, stmt),
+            Statement::DropView { name, if_exists } => self.drop_view(tx, stmt, name, *if_exists),
+            Statement::DropTable { name, .. } if self.views.contains_key(name) => Err(DbError::new(
+                "42809",
+                format!("\"{}\" adalah VIEW; gunakan DROP VIEW", name),
+            )),
             Statement::DropTable { name, if_exists } => {
                 match self.tables.get(name) {
                     None if *if_exists => return Ok(QueryResult::command("DROP TABLE")),
@@ -2223,9 +2249,20 @@ impl Database {
             }
         }
         let users = self.user_snapshot();
-        if !fks.is_empty() || !users.is_empty() {
+        let mut views: Vec<(&String, &ViewDef)> = self.views.iter().collect();
+        views.sort_by_key(|(_, v)| v.seq);
+        let views: Vec<Statement> = views
+            .into_iter()
+            .map(|(n, v)| Statement::CreateView {
+                name: n.clone(),
+                columns: vec![],
+                query: Box::new(v.query.clone()),
+                or_replace: true,
+            })
+            .collect();
+        if !fks.is_empty() || !users.is_empty() || !views.is_empty() {
             let mut enc = TxnEncoder::default();
-            for f in fks.iter().chain(users.iter()) {
+            for f in fks.iter().chain(views.iter()).chain(users.iter()) {
                 enc.sql(&f.to_string());
             }
             records.push(enc.finish());
@@ -2544,6 +2581,34 @@ mod tests {
         db.run_sql("INSERT IGNORE INTO stok VALUES ('A', 7, 'z'), ('C', 7, 'ceri')").unwrap();
         assert_eq!(qt(&mut db, "SELECT kode FROM stok ORDER BY kode"), vec![vec!["A"], vec!["C"]]);
         assert_eq!(qt(&mut db, "INSERT INTO stok VALUES ('C', 1, 'ceri') ON CONFLICT (kode) DO UPDATE SET qty = excluded.qty RETURNING qty"), vec![vec!["1"]]);
+    }
+
+    #[test]
+    fn views() {
+        let dir = std::env::temp_dir().join(format!("axv{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut db = Database::open(&dir, false).unwrap();
+            db.run_sql("CREATE TABLE akun (id INT PRIMARY KEY, nama TEXT)").unwrap();
+            db.run_sql("CREATE TABLE mutasi (id INT PRIMARY KEY, akun_id INT, jml DECIMAL(18,2))").unwrap();
+            db.run_sql("INSERT INTO akun VALUES (1,'kas'),(2,'bank')").unwrap();
+            db.run_sql("INSERT INTO mutasi VALUES (1,1,100),(2,1,-25.5),(3,2,1000)").unwrap();
+            db.run_sql("CREATE VIEW saldo AS SELECT a.id, a.nama, sum(m.jml) AS total FROM akun a JOIN mutasi m ON m.akun_id = a.id GROUP BY a.id, a.nama").unwrap();
+            db.run_sql("CREATE VIEW besar (nm, tot) AS SELECT nama, total FROM saldo WHERE total > 100").unwrap();
+            assert!(db.run_sql("CREATE OR REPLACE VIEW saldo AS SELECT * FROM besar").is_err());
+        }
+        let mut db = Database::open(&dir, false).unwrap();
+        assert_eq!(qt(&mut db, "SELECT nama, total FROM saldo ORDER BY id"), vec![vec!["kas", "74.50"], vec!["bank", "1000.00"]]);
+        assert_eq!(qt(&mut db, "SELECT b.nm, b.tot FROM besar b"), vec![vec!["bank", "1000.00"]]);
+        assert_eq!(qt(&mut db, "SELECT s.nama FROM saldo s JOIN akun a ON a.id = s.id WHERE a.id = 1"), vec![vec!["kas"]]);
+        assert!(db.run_sql("DROP TABLE saldo").is_err());
+        db.run_sql("DROP VIEW besar").unwrap();
+        assert!(db.run_sql("SELECT * FROM besar").is_err());
+        db.run_sql("CHECKPOINT").unwrap();
+        drop(db);
+        let mut db = Database::open(&dir, false).unwrap();
+        assert_eq!(qt(&mut db, "SELECT count(*) FROM saldo"), vec![vec!["2"]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

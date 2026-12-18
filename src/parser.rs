@@ -427,6 +427,49 @@ impl Parser {
                 "AxeraSQL tahap ini baru punya satu database (axerasql) dan schema public; buat tabel langsung di sana".into(),
             );
         }
+        let or_replace = if self.eat_kw("or") {
+            self.expect_kw("replace")?;
+            true
+        } else {
+            false
+        };
+        // MySQL: ALGORITHM=.. DEFINER=.. SQL SECURITY ..
+        loop {
+            if self.eat_kw("algorithm") || self.eat_kw("definer") {
+                self.eat(&Token::Eq);
+                self.pos += 1;
+                if matches!(self.peek(), Some(Token::Ident(s)) if s.starts_with('@')) {
+                    self.pos += 1;
+                }
+            } else if self.eat_kw("sql") {
+                self.expect_kw("security")?;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.eat_kw("view") {
+            let name = self.parse_table_name()?;
+            let mut columns = Vec::new();
+            if self.eat(&Token::LParen) {
+                loop {
+                    columns.push(self.parse_ident()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            self.expect_kw("as")?;
+            let query = self.parse_select()?;
+            if self.eat_kw("with") {
+                self.skip_rest(); // WITH CHECK OPTION: diabaikan
+            }
+            return Ok(Statement::CreateView { name, columns, query: Box::new(query), or_replace });
+        }
+        if or_replace {
+            return Err("OR REPLACE hanya untuk VIEW".into());
+        }
         let unique = self.eat_kw("unique");
         if unique && !self.is_kw("index") {
             return Err("syntax error: diharapkan INDEX setelah UNIQUE".into());
@@ -835,6 +878,17 @@ impl Parser {
             let if_exists = self.parse_if_exists_kw();
             let name = self.parse_user_name()?;
             return Ok(Statement::DropUser { name, if_exists });
+        }
+        if self.eat_kw("view") {
+            let if_exists = if self.eat_kw("if") {
+                self.expect_kw("exists")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_table_name()?;
+            self.skip_rest();
+            return Ok(Statement::DropView { name, if_exists });
         }
         let is_index = if self.eat_kw("index") {
             true
@@ -1836,6 +1890,23 @@ mod tests {
         let sql = s[0].to_string();
         let s2 = parse_sql(&sql).unwrap();
         assert_eq!(s, s2);
+    }
+
+    #[test]
+    fn select_roundtrip() {
+        for q in [
+            "SELECT DISTINCT a, count(*) AS n FROM t WHERE a > 1 AND b LIKE 'x%' GROUP BY a HAVING count(*) > 2 ORDER BY n DESC LIMIT 10 OFFSET 2",
+            "WITH x AS (SELECT id FROM t) SELECT t.*, u.nama FROM t AS t LEFT JOIN u ON t.uid = u.id WHERE t.id IN (SELECT id FROM x) AND EXISTS (SELECT 1 FROM u WHERE u.id = 3)",
+            "SELECT id, sum(jml) OVER (PARTITION BY akun ORDER BY tgl DESC) AS s, row_number() OVER (ORDER BY id) FROM m",
+            "SELECT a FROM t UNION ALL SELECT b FROM u",
+            "SELECT (SELECT max(id) FROM u), count(DISTINCT a), CASE WHEN a = 1 THEN 'x' ELSE 'y' END FROM (SELECT * FROM t) AS d CROSS JOIN v",
+        ] {
+            let s1 = parse_sql(q).unwrap();
+            let Statement::Select(sel) = &s1[0] else { panic!() };
+            let text = sel.to_string();
+            let s2 = parse_sql(&text).unwrap_or_else(|e| panic!("{}: {}", text, e));
+            assert_eq!(s1, s2, "{}", text);
+        }
     }
 
     #[test]

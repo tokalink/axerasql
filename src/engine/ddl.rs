@@ -831,3 +831,122 @@ fn fk_parent_err(child: &Table, ci: usize, v: &Value) -> DbError {
         ),
     )
 }
+
+// ---------------------------------------------------------------------------
+// VIEW
+// ---------------------------------------------------------------------------
+
+/// Nama tabel/view yang dirujuk sebuah SELECT (termasuk subquery & CTE).
+fn referenced_names(s: &Select, out: &mut Vec<String>) {
+    if let Some(f) = &s.from {
+        out.push(f.clone());
+    }
+    let mut refs: Vec<&TableRef> = s.from_ref.iter().collect();
+    refs.extend(s.joins.iter().map(|j| &j.table));
+    for r in refs {
+        match &r.subquery {
+            Some(q) => referenced_names(q, out),
+            None => out.push(r.name.clone()),
+        }
+    }
+    for (_, q) in &s.ctes {
+        referenced_names(q, out);
+    }
+    for (_, _, q) in &s.set_ops {
+        referenced_names(q, out);
+    }
+    let mut c = s.clone();
+    let mut subs = Vec::new();
+    c.for_each_expr_mut(&mut |e| match e {
+        Expr::Subquery(q) | Expr::Exists(q, _) | Expr::InSubquery(_, q, _) => subs.push((**q).clone()),
+        _ => {}
+    });
+    for q in &subs {
+        referenced_names(q, out);
+    }
+}
+
+impl Database {
+    pub fn view_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.views.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn view_sql(&self, name: &str) -> Option<String> {
+        self.views.get(name).map(|v| v.query.to_string())
+    }
+
+    pub(super) fn create_view(&mut self, tx: TxId, stmt: &Statement) -> Result<QueryResult, DbError> {
+        let Statement::CreateView { name, columns, query, or_replace } = stmt else { unreachable!() };
+        if self.tables.contains_key(name) {
+            return Err(DbError::new("42P07", format!("sudah ada tabel bernama \"{}\"", name)));
+        }
+        if self.views.contains_key(name) && !or_replace {
+            return Err(DbError::new("42P07", format!("view \"{}\" sudah ada", name)));
+        }
+        // tolak rujukan melingkar (v1 -> v2 -> v1)
+        let mut seen = vec![];
+        let mut stack = vec![];
+        referenced_names(query, &mut stack);
+        while let Some(n) = stack.pop() {
+            if n == *name {
+                return Err(DbError::new("42P17", format!("view \"{}\" merujuk dirinya sendiri", name)));
+            }
+            if seen.contains(&n) {
+                continue;
+            }
+            if let Some(v) = self.views.get(&n) {
+                referenced_names(&v.query, &mut stack);
+            }
+            seen.push(n);
+        }
+        // validasi & ambil nama kolom
+        let desc = self.describe_select(query)?;
+        let out_cols: Vec<String> = desc.columns.unwrap_or_default().into_iter().map(|c| c.0).collect();
+        let mut q = (**query).clone();
+        if !columns.is_empty() {
+            if columns.len() != out_cols.len() {
+                return Err(DbError::new(
+                    "42601",
+                    format!("view punya {} nama kolom tetapi query menghasilkan {} kolom", columns.len(), out_cols.len()),
+                ));
+            }
+            let simple = q.set_ops.is_empty()
+                && q.items.len() == columns.len()
+                && q.items.iter().all(|i| matches!(i, SelectItem::Expr(..)));
+            if simple {
+                for (it, c) in q.items.iter_mut().zip(columns) {
+                    if let SelectItem::Expr(_, a) = it {
+                        *a = Some(c.clone());
+                    }
+                }
+            } else {
+                let mut outer = crate::parser::empty_select();
+                outer.from_ref = Some(TableRef { name: "__v".into(), alias: Some("__v".into()), subquery: Some(Box::new(q)) });
+                outer.items = out_cols
+                    .iter()
+                    .zip(columns)
+                    .map(|(o, c)| SelectItem::Expr(Expr::Column(format!("__v.{}", o)), Some(c.clone())))
+                    .collect();
+                q = outer;
+            }
+        }
+        let logged = Statement::CreateView { name: name.clone(), columns: vec![], query: Box::new(q.clone()), or_replace: true };
+        self.view_seq += 1;
+        let old = self.views.insert(name.clone(), ViewDef { query: q, seq: self.view_seq });
+        self.log_ddl(tx, &logged, Undo::View(name.clone(), old));
+        Ok(QueryResult::command("CREATE VIEW"))
+    }
+
+    pub(super) fn drop_view(&mut self, tx: TxId, stmt: &Statement, name: &str, if_exists: bool) -> Result<QueryResult, DbError> {
+        match self.views.remove(name) {
+            None if if_exists => Ok(QueryResult::command("DROP VIEW")),
+            None => Err(DbError::new("42P01", format!("view \"{}\" tidak ada", name))),
+            Some(old) => {
+                self.log_ddl(tx, stmt, Undo::View(name.to_string(), Some(old)));
+                Ok(QueryResult::command("DROP VIEW"))
+            }
+        }
+    }
+}

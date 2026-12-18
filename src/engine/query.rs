@@ -333,6 +333,9 @@ impl Database {
 
     fn run_core(&self, s: &Select, tx: TxId, scope: &Scope, describe: bool) -> Result<QueryResult, DbError> {
         let mut s: Cow<Select> = Cow::Borrowed(s);
+        if !self.views.is_empty() {
+            self.expand_views(&mut s, scope);
+        }
         if Self::select_has_subquery(&s) {
             self.resolve_select_subqueries(s.to_mut(), tx, scope, describe)?;
         }
@@ -381,6 +384,36 @@ impl Database {
         }
         r.tag = format!("SELECT {}", r.rows.len());
         Ok(r)
+    }
+
+    /// Ganti rujukan VIEW di FROM/JOIN dengan subquery definisinya.
+    fn expand_views(&self, s: &mut Cow<Select>, scope: &Scope) {
+        let is_view = |n: &str| scope.get(n).is_none() && !self.tables.contains_key(n) && self.views.contains_key(n);
+        let needs = s.from_ref.as_ref().map_or(s.from.as_deref().map_or(false, |n| is_view(n)), |r| r.subquery.is_none() && is_view(&r.name))
+            || s.joins.iter().any(|j| j.table.subquery.is_none() && is_view(&j.table.name));
+        if !needs {
+            return;
+        }
+        let s = s.to_mut();
+        if s.from_ref.is_none() {
+            if let Some(n) = s.from.clone() {
+                s.from_ref = Some(TableRef { name: n, alias: None, subquery: None });
+            }
+        }
+        let fix = |r: &mut TableRef| {
+            if r.subquery.is_none() && is_view(&r.name) {
+                r.subquery = Some(Box::new(self.views[&r.name].query.clone()));
+                if r.alias.is_none() {
+                    r.alias = Some(r.name.clone());
+                }
+            }
+        };
+        if let Some(r) = s.from_ref.as_mut() {
+            fix(r);
+        }
+        for j in &mut s.joins {
+            fix(&mut j.table);
+        }
     }
 
     /// Bentuk tabel sementara dari FROM + JOIN.
