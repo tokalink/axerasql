@@ -1,5 +1,5 @@
-// Rust + tokio-postgres ke AxeraSQL (port 5433).
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw cargo run --release --bin pg
+// Rust + tokio-postgres ke AxeraSQL (port 7432).
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw cargo run --release --bin pg
 use std::env;
 use tokio_postgres::NoTls;
 
@@ -12,8 +12,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = format!(
         "host={} port={} user={} password={} dbname=app",
         var("AXERA_HOST", "127.0.0.1"),
-        var("AXERA_PG_PORT", "5433"),
-        var("AXERA_USER", "admin"),
+        var("AXERA_PG_PORT", "7432"),
+        var("AXERA_USER", "axera"),
         var("AXERA_PASSWORD", ""),
     );
     let (mut client, conn) = tokio_postgres::connect(&cfg, NoTls).await?;

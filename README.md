@@ -3,8 +3,8 @@
 Database SQL yang dibangun dari nol dengan Rust, **tanpa satu pun dependency**.
 AxeraSQL berbicara dengan **dua protokol sekaligus**:
 
-- **PostgreSQL** (port 5433): psql, pgAdmin, DBeaver, Navicat, PDO pgsql, pgx, node-pg, tokio-postgres, dll.
-- **MySQL / MariaDB** (port 3306): mysql/mariadb CLI, Navicat, PHP mysqli & PDO mysql, Go go-sql-driver, Node mysql2, dll.
+- **PostgreSQL** (port 7432): psql, pgAdmin, DBeaver, Navicat, PDO pgsql, pgx, node-pg, tokio-postgres, dll.
+- **MySQL / MariaDB** (port 7306): mysql/mariadb CLI, Navicat, PHP mysqli & PDO mysql, Go go-sql-driver, Node mysql2, dll.
 
 Kedua protokol memakai engine, data, user, dan transaksi yang sama, jadi aplikasi
 PHP lama (MySQL) dan layanan Go baru (PostgreSQL) bisa membaca data yang sama.
@@ -16,18 +16,18 @@ PHP lama (MySQL) dan layanan Go baru (PostgreSQL) bisa membaca data yang sama.
 
 ```bash
 cargo build --release
-./target/release/axerasql --data ./data --user admin --password 'GantiPasswordIni!'
+./target/release/axerasql --data ./data --user axera --password 'GantiPasswordIni!'
 ```
 
 | Opsi | Arti |
 |---|---|
 | `--host 0.0.0.0` | alamat listen (default `127.0.0.1`); selain localhost **wajib** `--password` |
-| `--port 5433` | port protokol PostgreSQL |
-| `--mysql-port 3306` | port protokol MySQL/MariaDB; `--no-mysql` untuk mematikan |
+| `--port 7432` | port protokol PostgreSQL |
+| `--mysql-port 7306` | port protokol MySQL/MariaDB; `--no-mysql` untuk mematikan |
 | `--data ./data` | folder data (WAL + snapshot) |
 | `--memory` | tanpa file, data hilang saat server mati |
 | `--fsync` | fsync setiap commit (paling aman; commit bersamaan digabung lewat group commit) |
-| `--user admin --password pw` | user admin (superuser); password disimpan sebagai hash |
+| `--user axera --password pw` | user axera (superuser); password disimpan sebagai hash |
 | `--auth scram\|password` | metode login PostgreSQL (default SCRAM-SHA-256) |
 | `--max-connections 500` | batas koneksi bersamaan (kedua protokol) |
 | `--max-message 64` | ukuran maksimum satu query/paket (MB) |
@@ -36,42 +36,42 @@ cargo build --release
 Coba:
 
 ```bash
-psql  -h 127.0.0.1 -p 5433 -U admin -d app
-mysql -h 127.0.0.1 -P 3306 -u admin -p app
+psql  -h 127.0.0.1 -p 7432 -U axera -d app
+mysql -h 127.0.0.1 -P 7306 -u axera -p app
 ```
 
 ## Koneksi dari bahasa lain
 
 **PHP (PDO MySQL / mysqli)**
 ```php
-$pdo = new PDO("mysql:host=127.0.0.1;port=3306;dbname=app;charset=utf8mb4", "admin", "pw");
+$pdo = new PDO("mysql:host=127.0.0.1;port=7306;dbname=app;charset=utf8mb4", "axera", "pw");
 $st = $pdo->prepare("SELECT * FROM akun WHERE id = ?");
 $st->execute([1]);
 ```
 
 **PHP (PDO PostgreSQL)**
 ```php
-$pdo = new PDO("pgsql:host=127.0.0.1;port=5433;dbname=app", "admin", "pw");
+$pdo = new PDO("pgsql:host=127.0.0.1;port=7432;dbname=app", "axera", "pw");
 ```
 
 **Go (pgx atau go-sql-driver/mysql)**
 ```go
-pool, _ := pgxpool.New(ctx, "postgres://admin:pw@127.0.0.1:5433/app?sslmode=disable")
-db, _ := sql.Open("mysql", "admin:pw@tcp(127.0.0.1:3306)/app")
+pool, _ := pgxpool.New(ctx, "postgres://axera:pw@127.0.0.1:7432/app?sslmode=disable")
+db, _ := sql.Open("mysql", "axera:pw@tcp(127.0.0.1:7306)/app")
 ```
 
 **Node.js (pg atau mysql2)**
 ```js
-const pool = new Pool({ host: '127.0.0.1', port: 5433, user: 'admin', password: 'pw', database: 'app' });
-const conn = await mysql.createConnection({ host: '127.0.0.1', port: 3306, user: 'admin', password: 'pw', database: 'app' });
+const pool = new Pool({ host: '127.0.0.1', port: 7432, user: 'axera', password: 'pw', database: 'app' });
+const conn = await mysql.createConnection({ host: '127.0.0.1', port: 7306, user: 'axera', password: 'pw', database: 'app' });
 ```
 
 **Rust (tokio-postgres)**
 ```rust
-let (client, conn) = tokio_postgres::connect("host=127.0.0.1 port=5433 user=admin password=pw", NoTls).await?;
+let (client, conn) = tokio_postgres::connect("host=127.0.0.1 port=7432 user=axera password=pw", NoTls).await?;
 ```
 
-**Navicat / DBeaver / HeidiSQL / pgAdmin** (langkah rinci di [docs/GUI.md](docs/GUI.md)): pilih koneksi PostgreSQL (port 5433) atau MySQL (port 3306).
+**Navicat / DBeaver / HeidiSQL / pgAdmin** (langkah rinci di [docs/GUI.md](docs/GUI.md)): pilih koneksi PostgreSQL (port 7432) atau MySQL (port 7306).
 Tab tabel, kolom, index, DDL, dan data sudah bisa dibuka.
 
 Contoh lengkap (CRUD, transaksi, DECIMAL) untuk PHP, Go, Node.js, dan Rust ada di
@@ -222,12 +222,12 @@ MariaDB `innodb_flush_log_at_trx_commit=2`, AxeraSQL tanpa `--fsync`
 | Transfer saldo, 16 klien | **19,1 rb/dtk** | 17,1 rb/dtk |
 
 Ulangi sendiri: `bench/postgres-axerasql` (AxeraSQL & PostgreSQL) dan `bench/mysql`
-(AxeraSQL lewat port 3306 & MariaDB/MySQL).
+(AxeraSQL lewat port 7306 & MariaDB/MySQL).
 
 Catatan jujur: keunggulan terbesar ada di agregasi dan scan paralel. Untuk transaksi
 tulis yang banyak bolak-balik jaringan, hasilnya sedikit di atas PostgreSQL/MariaDB.
 Driver Go MySQL melakukan prepare+execute+close per query berparameter, sehingga angka
-throughput lewat port 3306 lebih rendah daripada lewat pgx untuk server yang sama.
+throughput lewat port 7306 lebih rendah daripada lewat pgx untuk server yang sama.
 Penambahan DECIMAL, constraint, dan keamanan membuat scan sekitar 10-30% lebih lambat
 dibanding versi Tahap 1, tetapi masih lebih cepat dari PostgreSQL dan MariaDB di semua uji
 di atas. Perbandingan ini adil untuk data yang muat di RAM.

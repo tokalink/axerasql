@@ -1,5 +1,5 @@
-// Rust + crate `mysql` ke AxeraSQL (port 3306).
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw cargo run --release --bin mysql
+// Rust + crate `mysql` ke AxeraSQL (port 7306).
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw cargo run --release --bin mysql
 use mysql::prelude::*;
 use mysql::*;
 use std::env;
@@ -11,10 +11,10 @@ fn var(k: &str, d: &str) -> String {
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let url = format!(
         "mysql://{}:{}@{}:{}/app?prefer_socket=false",
-        var("AXERA_USER", "admin"),
+        var("AXERA_USER", "axera"),
         var("AXERA_PASSWORD", ""),
         var("AXERA_HOST", "127.0.0.1"),
-        var("AXERA_MYSQL_PORT", "3306"),
+        var("AXERA_MYSQL_PORT", "7306"),
     );
     // prefer_socket=false: crate ini kalau tidak dimatikan menanyakan @@socket ke server.
     let pool = Pool::new(Opts::from_url(&url)?)?;

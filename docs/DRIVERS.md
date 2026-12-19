@@ -7,10 +7,10 @@ total DECIMAL tepat (`6000000.50`), lalu membersihkan tabelnya.
 Jalankan server, lalu atur environment yang dibaca semua contoh:
 
 ```bash
-axerasql --data ./data --user admin --password 'pw' &
+axerasql --data ./data --user axera --password 'pw' &
 
-export AXERA_USER=admin AXERA_PASSWORD=pw
-# opsional: AXERA_HOST (default 127.0.0.1), AXERA_PG_PORT (5433), AXERA_MYSQL_PORT (3306)
+export AXERA_USER=axera AXERA_PASSWORD=pw
+# opsional: AXERA_HOST (default 127.0.0.1), AXERA_PG_PORT (7432), AXERA_MYSQL_PORT (7306)
 ```
 
 | Bahasa | Protokol | Driver | Perintah |
@@ -34,13 +34,13 @@ Windows: aktifkan di `php.ini`, mis. `extension=pdo_pgsql`).
 
 ```php
 // PostgreSQL
-$pdo = new PDO("pgsql:host=127.0.0.1;port=5433;dbname=app", "admin", "pw",
+$pdo = new PDO("pgsql:host=127.0.0.1;port=7432;dbname=app", "axera", "pw",
                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 // MySQL
-$pdo = new PDO("mysql:host=127.0.0.1;port=3306;dbname=app;charset=utf8mb4", "admin", "pw",
+$pdo = new PDO("mysql:host=127.0.0.1;port=7306;dbname=app;charset=utf8mb4", "axera", "pw",
                [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false]);
 // mysqli
-$db = new mysqli("127.0.0.1", "admin", "pw", "app", 3306);
+$db = new mysqli("127.0.0.1", "axera", "pw", "app", 7306);
 ```
 
 Baca `DECIMAL` sebagai string (jangan `float`) untuk uang.
@@ -48,8 +48,8 @@ Baca `DECIMAL` sebagai string (jangan `float`) untuk uang.
 ## Go
 
 ```go
-pool, _ := pgxpool.New(ctx, "postgres://admin:pw@127.0.0.1:5433/app?sslmode=disable")
-db, _   := sql.Open("mysql", "admin:pw@tcp(127.0.0.1:3306)/app?parseTime=true")
+pool, _ := pgxpool.New(ctx, "postgres://axera:pw@127.0.0.1:7432/app?sslmode=disable")
+db, _   := sql.Open("mysql", "axera:pw@tcp(127.0.0.1:7306)/app?parseTime=true")
 ```
 
 Jika password mengandung karakter khusus (`@ : / ?`), URL-escape untuk pgx (`url.QueryEscape`).
@@ -57,8 +57,8 @@ Jika password mengandung karakter khusus (`@ : / ?`), URL-escape untuk pgx (`url
 ## Node.js
 
 ```js
-const pool = new Pool({ host: '127.0.0.1', port: 5433, user: 'admin', password: 'pw', database: 'app' }); // pg
-const conn = await mysql.createConnection({ host: '127.0.0.1', port: 3306, user: 'admin', password: 'pw',
+const pool = new Pool({ host: '127.0.0.1', port: 7432, user: 'axera', password: 'pw', database: 'app' }); // pg
+const conn = await mysql.createConnection({ host: '127.0.0.1', port: 7306, user: 'axera', password: 'pw',
                                             database: 'app', decimalNumbers: false });                   // mysql2
 ```
 
@@ -70,10 +70,10 @@ BEGIN..COMMIT; `pool.query` bisa memakai koneksi berbeda tiap panggilan.
 
 ```rust
 // tokio-postgres
-let (client, conn) = tokio_postgres::connect("host=127.0.0.1 port=5433 user=admin password=pw dbname=app", NoTls).await?;
+let (client, conn) = tokio_postgres::connect("host=127.0.0.1 port=7432 user=axera password=pw dbname=app", NoTls).await?;
 tokio::spawn(async move { let _ = conn.await; });
 // crate mysql
-let pool = Pool::new(Opts::from_url("mysql://admin:pw@127.0.0.1:3306/app?prefer_socket=false")?)?;
+let pool = Pool::new(Opts::from_url("mysql://axera:pw@127.0.0.1:7306/app?prefer_socket=false")?)?;
 ```
 
 Catatan untuk Rust:

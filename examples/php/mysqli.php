@@ -1,9 +1,9 @@
 <?php
-// PHP + mysqli ke AxeraSQL (port 3306). Butuh ekstensi mysqli.
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw php mysqli.php
+// PHP + mysqli ke AxeraSQL (port 7306). Butuh ekstensi mysqli.
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw php mysqli.php
 $host = getenv('AXERA_HOST') ?: '127.0.0.1';
-$port = (int)(getenv('AXERA_MYSQL_PORT') ?: 3306);
-$user = getenv('AXERA_USER') ?: 'admin';
+$port = (int)(getenv('AXERA_MYSQL_PORT') ?: 7306);
+$user = getenv('AXERA_USER') ?: 'axera';
 $pass = getenv('AXERA_PASSWORD') ?: '';
 
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);   // error jadi exception

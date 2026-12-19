@@ -1,5 +1,5 @@
-// Go + pgx (protokol PostgreSQL, port 5433).
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw go run .
+// Go + pgx (protokol PostgreSQL, port 7432).
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw go run .
 package main
 
 import (
@@ -23,8 +23,8 @@ func env(k, d string) string {
 func main() {
 	ctx := context.Background()
 	dsn := fmt.Sprintf("postgres://%s:%s@%s:%s/app?sslmode=disable",
-		url.QueryEscape(env("AXERA_USER", "admin")), url.QueryEscape(env("AXERA_PASSWORD", "")),
-		env("AXERA_HOST", "127.0.0.1"), env("AXERA_PG_PORT", "5433"))
+		url.QueryEscape(env("AXERA_USER", "axera")), url.QueryEscape(env("AXERA_PASSWORD", "")),
+		env("AXERA_HOST", "127.0.0.1"), env("AXERA_PG_PORT", "7432"))
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		log.Fatal(err)

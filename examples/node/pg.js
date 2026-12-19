@@ -1,12 +1,12 @@
-// Node.js + pg (node-postgres) ke AxeraSQL (port 5433).
-// Jalankan: npm install && AXERA_USER=admin AXERA_PASSWORD=pw node pg.js
+// Node.js + pg (node-postgres) ke AxeraSQL (port 7432).
+// Jalankan: npm install && AXERA_USER=axera AXERA_PASSWORD=pw node pg.js
 const { Pool } = require('pg');
 const assert = require('node:assert');
 
 const pool = new Pool({
   host: process.env.AXERA_HOST || '127.0.0.1',
-  port: Number(process.env.AXERA_PG_PORT || 5433),
-  user: process.env.AXERA_USER || 'admin',
+  port: Number(process.env.AXERA_PG_PORT || 7432),
+  user: process.env.AXERA_USER || 'axera',
   password: process.env.AXERA_PASSWORD || '',
   database: 'app',
   max: 4,

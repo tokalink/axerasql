@@ -3,15 +3,15 @@
 Jalankan server dulu:
 
 ```bash
-axerasql --data ./data --user admin --password 'GantiPasswordIni!'
+axerasql --data ./data --user axera --password 'GantiPasswordIni!'
 ```
 
 AxeraSQL bisa dihubungi lewat **dua jalur**. Pilih sesuai tool/driver yang Anda punya:
 
 | Jalur | Port | Pilih jenis koneksi |
 |---|---|---|
-| PostgreSQL | **5433** | PostgreSQL |
-| MySQL / MariaDB | **3306** | MySQL atau MariaDB |
+| PostgreSQL | **7432** | PostgreSQL |
+| MySQL / MariaDB | **7306** | MySQL atau MariaDB |
 
 Isian umum di semua tool: **Host** `127.0.0.1`, **Username/Password** sesuai `--user/--password`,
 **Database** isi `app` (nama bebas, hanya ada satu database per server). **Jangan** aktifkan SSL/TLS
@@ -21,13 +21,13 @@ Isian umum di semua tool: **Host** `127.0.0.1`, **Username/Password** sesuai `--
 
 **Jalur PostgreSQL**
 1. *Connection* → **PostgreSQL**.
-2. Connection Name: `AxeraSQL`; Host: `127.0.0.1`; Port: `5433`; Initial Database: `app`;
+2. Connection Name: `AxeraSQL`; Host: `127.0.0.1`; Port: `7432`; Initial Database: `app`;
    User Name/Password: sesuai server.
 3. Tab *SSL*, *SSH*, *HTTP* biarkan mati. **Test Connection** → OK.
 
 **Jalur MySQL**
 1. *Connection* → **MySQL** (atau **MariaDB**).
-2. Host `127.0.0.1`, Port `3306`, user/password sesuai server. Test Connection.
+2. Host `127.0.0.1`, Port `7306`, user/password sesuai server. Test Connection.
 
 Tabel, kolom, index, DDL, dan data bisa dibuka dan diedit dari tab objek. Jika Navicat
 menampilkan peringatan versi, abaikan: server memperkenalkan diri sebagai AxeraSQL yang
@@ -36,7 +36,7 @@ kompatibel dengan MySQL 8 / PostgreSQL 16.
 ## DBeaver
 
 1. *Database → New Database Connection*.
-2. Pilih **PostgreSQL** (port 5433) atau **MySQL**/**MariaDB** (port 3306), *Next*.
+2. Pilih **PostgreSQL** (port 7432) atau **MySQL**/**MariaDB** (port 7306), *Next*.
 3. Isi Host, Port, Database `app`, Username, Password. Driver diunduh otomatis saat pertama kali.
 4. Untuk jalur MySQL, tab *Driver properties* → set `allowPublicKeyRetrieval=true` dan `useSSL=false`
    bila muncul error "Public Key Retrieval is not allowed" atau "SSL".
@@ -45,8 +45,8 @@ kompatibel dengan MySQL 8 / PostgreSQL 16.
 ## HeidiSQL (Windows)
 
 1. *Session Manager → New → Session in root folder*.
-2. *Network type*: **MariaDB or MySQL (TCP/IP)** (jalur MySQL, port 3306) atau
-   **PostgreSQL (TCP/IP)** (port 5433).
+2. *Network type*: **MariaDB or MySQL (TCP/IP)** (jalur MySQL, port 7306) atau
+   **PostgreSQL (TCP/IP)** (port 7432).
 3. Hostname `127.0.0.1`, User, Password, Port. Untuk PostgreSQL isi *Database* `app`.
 4. Tab *Advanced*: tidak perlu mengubah apa pun. Klik **Open**.
 
@@ -55,11 +55,11 @@ kompatibel dengan MySQL 8 / PostgreSQL 16.
 ## pgAdmin / psql / mysql CLI
 
 ```bash
-psql  -h 127.0.0.1 -p 5433 -U admin -d app
-mysql -h 127.0.0.1 -P 3306 -u admin -p app
+psql  -h 127.0.0.1 -p 7432 -U axera -d app
+mysql -h 127.0.0.1 -P 7306 -u axera -p app
 ```
 
-pgAdmin: *Register → Server*, tab *Connection*: host, port 5433, Maintenance database `app`,
+pgAdmin: *Register → Server*, tab *Connection*: host, port 7432, Maintenance database `app`,
 username/password; tab *SSL* set `Disable`.
 
 ## Pemecahan masalah

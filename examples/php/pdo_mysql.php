@@ -1,9 +1,9 @@
 <?php
-// PHP + PDO MySQL ke AxeraSQL (port 3306). Butuh ekstensi pdo_mysql.
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw php pdo_mysql.php
+// PHP + PDO MySQL ke AxeraSQL (port 7306). Butuh ekstensi pdo_mysql.
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw php pdo_mysql.php
 $host = getenv('AXERA_HOST') ?: '127.0.0.1';
-$port = getenv('AXERA_MYSQL_PORT') ?: '3306';
-$user = getenv('AXERA_USER') ?: 'admin';
+$port = getenv('AXERA_MYSQL_PORT') ?: '7306';
+$user = getenv('AXERA_USER') ?: 'axera';
 $pass = getenv('AXERA_PASSWORD') ?: '';
 
 $pdo = new PDO("mysql:host=$host;port=$port;dbname=app;charset=utf8mb4", $user, $pass, [

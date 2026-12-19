@@ -1,13 +1,13 @@
-// Node.js + mysql2 ke AxeraSQL (port 3306).
-// Jalankan: npm install && AXERA_USER=admin AXERA_PASSWORD=pw node mysql2.js
+// Node.js + mysql2 ke AxeraSQL (port 7306).
+// Jalankan: npm install && AXERA_USER=axera AXERA_PASSWORD=pw node mysql2.js
 const mysql = require('mysql2/promise');
 const assert = require('node:assert');
 
 (async () => {
   const pool = mysql.createPool({
     host: process.env.AXERA_HOST || '127.0.0.1',
-    port: Number(process.env.AXERA_MYSQL_PORT || 3306),
-    user: process.env.AXERA_USER || 'admin',
+    port: Number(process.env.AXERA_MYSQL_PORT || 7306),
+    user: process.env.AXERA_USER || 'axera',
     password: process.env.AXERA_PASSWORD || '',
     database: 'app',
     connectionLimit: 4,

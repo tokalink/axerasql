@@ -1,5 +1,5 @@
-// Go + go-sql-driver/mysql (protokol MySQL, port 3306).
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw go run .
+// Go + go-sql-driver/mysql (protokol MySQL, port 7306).
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw go run .
 package main
 
 import (
@@ -20,8 +20,8 @@ func env(k, d string) string {
 
 func main() {
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/app?parseTime=true",
-		env("AXERA_USER", "admin"), env("AXERA_PASSWORD", ""),
-		env("AXERA_HOST", "127.0.0.1"), env("AXERA_MYSQL_PORT", "3306"))
+		env("AXERA_USER", "axera"), env("AXERA_PASSWORD", ""),
+		env("AXERA_HOST", "127.0.0.1"), env("AXERA_MYSQL_PORT", "7306"))
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		log.Fatal(err)

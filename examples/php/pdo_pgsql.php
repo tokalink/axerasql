@@ -1,9 +1,9 @@
 <?php
-// PHP + PDO PostgreSQL ke AxeraSQL (port 5433). Butuh ekstensi pdo_pgsql.
-// Jalankan: AXERA_USER=admin AXERA_PASSWORD=pw php pdo_pgsql.php
+// PHP + PDO PostgreSQL ke AxeraSQL (port 7432). Butuh ekstensi pdo_pgsql.
+// Jalankan: AXERA_USER=axera AXERA_PASSWORD=pw php pdo_pgsql.php
 $host = getenv('AXERA_HOST') ?: '127.0.0.1';
-$port = getenv('AXERA_PG_PORT') ?: '5433';
-$user = getenv('AXERA_USER') ?: 'admin';
+$port = getenv('AXERA_PG_PORT') ?: '7432';
+$user = getenv('AXERA_USER') ?: 'axera';
 $pass = getenv('AXERA_PASSWORD') ?: '';
 
 $pdo = new PDO("pgsql:host=$host;port=$port;dbname=app", $user, $pass, [
