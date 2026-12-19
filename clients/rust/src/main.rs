@@ -5,7 +5,7 @@ use tokio_postgres::NoTls;
 async fn main() -> Result<(), tokio_postgres::Error> {
     let (mut client, conn) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port=5433 user={} password='{}' dbname=app",
+            "host=127.0.0.1 port=7432 user={} password='{}' dbname=app",
             std::env::var("AXERA_USER").unwrap_or("app".into()),
             std::env::var("AXERA_PASSWORD").unwrap_or_default()
         ),

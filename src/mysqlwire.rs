@@ -126,11 +126,13 @@ fn sysvars() -> Vec<(&'static str, Value)> {
         ("net_read_timeout", Value::Int(30)),
         ("net_write_timeout", Value::Int(60)),
         ("performance_schema", t("OFF")),
+        ("socket", t("")),
         ("port", Value::Int(3306)),
         ("protocol_version", Value::Int(10)),
         ("query_cache_size", Value::Int(0)),
         ("query_cache_type", t("OFF")),
-        ("read_only", Value::Int(0)),
+        ("read_only", Value::Int(crate::repl::is_standby() as i64)),
+        ("super_read_only", Value::Int(crate::repl::is_standby() as i64)),
         ("sql_auto_is_null", Value::Int(0)),
         ("sql_mode", t("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION")),
         ("sql_safe_updates", Value::Int(0)),
@@ -139,9 +141,9 @@ fn sysvars() -> Vec<(&'static str, Value)> {
         ("system_time_zone", t("UTC")),
         ("time_zone", t("SYSTEM")),
         ("transaction_isolation", t("READ-COMMITTED")),
-        ("transaction_read_only", Value::Int(0)),
+        ("transaction_read_only", Value::Int(crate::repl::is_standby() as i64)),
         ("tx_isolation", t("READ-COMMITTED")),
-        ("tx_read_only", Value::Int(0)),
+        ("tx_read_only", Value::Int(crate::repl::is_standby() as i64)),
         ("unique_checks", Value::Int(1)),
         ("version", t(SERVER_VERSION)),
         ("version_comment", t("AxeraSQL")),
@@ -411,7 +413,7 @@ impl MyConn {
         let plugin = if plugin.is_empty() { NATIVE.to_string() } else { plugin };
 
         let has_users = shared.read().has_users();
-        let user = if user.is_empty() { "root".to_string() } else { user };
+        let user = if user.is_empty() { crate::catalog::DEFAULT_ADMIN.to_string() } else { user };
         if has_users {
             let creds = shared.read().user(&user).and_then(|u| u.creds.clone());
             let ok = self.authenticate(&scramble, &plugin, token, creds.as_ref())?;
@@ -715,7 +717,10 @@ impl MyConn {
             self.found_rows = r.rows.len() as i64;
             return Ok(Outcome { result: r, affected: 0, insert_id: 0 });
         }
-        let txn_ctl = matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback);
+        let txn_ctl = matches!(
+            stmt,
+            Statement::Begin | Statement::Commit | Statement::Rollback | Statement::RollbackTo(_) | Statement::ReleaseSavepoint(_)
+        );
         if !txn_ctl && !self.autocommit && !self.sess.in_txn {
             self.sess.run_stmt(&Statement::Begin)?;
         }
@@ -792,7 +797,6 @@ impl MyConn {
                 let t = last_part(&toks, 1).unwrap_or_default();
                 Ok(Some(self.show_columns(&t, false, None)?))
             }
-            "savepoint" | "release" => Err(DbError::new("0A000", "SAVEPOINT belum didukung")),
             "lock" | "unlock" | "flush" | "analyze" | "optimize" | "check" | "repair" | "do" | "handler" => {
                 if first == "analyze" || first == "optimize" || first == "check" || first == "repair" {
                     let t = last_part(&toks, 2).unwrap_or_default();
@@ -910,18 +914,20 @@ impl MyConn {
             "tables" => {
                 let col = format!("Tables_in_{}", db);
                 let views_only = toks_compact(toks).contains("table_type='view'");
+                let no_views = toks_compact(toks).contains("table_type!='view'") || toks_compact(toks).contains("table_type='base table'");
                 let dbr = self.sess.shared.read();
-                let mut names: Vec<String> = dbr.all_tables().iter().map(|t| t.name.clone()).collect();
+                let mut names: Vec<(String, bool)> = dbr.all_tables().iter().map(|t| (t.name.clone(), false)).collect();
+                names.extend(dbr.view_names().into_iter().map(|v| (v, true)));
                 drop(dbr);
                 names.sort();
                 let rows = names
                     .into_iter()
-                    .filter(|_| !views_only)
-                    .filter(|n| like.as_ref().map_or(true, |p| like_ci(n, p)))
-                    .filter(|n| where_vals.is_empty() || where_vals.iter().any(|w| w.eq_ignore_ascii_case(n)) || toks_compact(toks).contains("table_type"))
-                    .map(|n| {
+                    .filter(|(_, v)| if views_only { *v } else { !(no_views && *v) })
+                    .filter(|(n, _)| like.as_ref().map_or(true, |p| like_ci(n, p)))
+                    .filter(|(n, _)| where_vals.is_empty() || where_vals.iter().any(|w| w.eq_ignore_ascii_case(n)) || toks_compact(toks).contains("table_type"))
+                    .map(|(n, v)| {
                         if full {
-                            vec![Value::Text(n), text("BASE TABLE")]
+                            vec![Value::Text(n), text(if v { "VIEW" } else { "BASE TABLE" })]
                         } else {
                             vec![Value::Text(n)]
                         }
@@ -944,6 +950,19 @@ impl MyConn {
             "create" => {
                 let kind = words.get(i + 1).cloned().unwrap_or_default();
                 match kind.as_str() {
+                    "table" | "view" if self.sess.shared.read().view_sql(&last_part(toks, i + 2).unwrap_or_default()).is_some() => {
+                        let t = last_part(toks, i + 2).unwrap_or_default();
+                        let q = self.sess.shared.read().view_sql(&t).unwrap_or_default();
+                        result(
+                            tcols(&["View", "Create View", "character_set_client", "collation_connection"]),
+                            vec![vec![
+                                Value::Text(t.clone()),
+                                Value::Text(format!("CREATE VIEW `{}` AS {}", t, backticks(&q))),
+                                text("utf8mb4"),
+                                text("utf8mb4_general_ci"),
+                            ]],
+                        )
+                    }
                     "table" => {
                         let t = last_part(toks, i + 2).unwrap_or_default();
                         let dbr = self.sess.shared.read();
@@ -1100,8 +1119,10 @@ impl MyConn {
     fn show_columns(&self, table: &str, full: bool, like: Option<String>) -> Result<Outcome, DbError> {
         let dbr = self.sess.shared.read();
         let t = dbr.table(table)?;
-        let uniq: Vec<String> = t.index_info().into_iter().filter(|i| i.2).map(|i| i.1).collect();
-        let idx: Vec<String> = t.index_info().into_iter().map(|i| i.1).collect();
+        let pkc = t.primary_columns();
+        let info = t.index_info();
+        let uniq: Vec<String> = info.iter().filter(|i| i.2 && i.1.len() == 1).map(|i| i.1[0].clone()).collect();
+        let idx: Vec<String> = info.iter().map(|i| i.1[0].clone()).collect();
         let mut rows = Vec::new();
         for c in &t.columns {
             if let Some(p) = &like {
@@ -1109,7 +1130,7 @@ impl MyConn {
                     continue;
                 }
             }
-            let key = if c.primary_key {
+            let key = if pkc.contains(&c.name) {
                 "PRI"
             } else if uniq.contains(&c.name) {
                 "UNI"
@@ -1150,12 +1171,12 @@ impl MyConn {
         let t = dbr.table(table)?;
         let n = t.row_count() as i64;
         let mut rows = Vec::new();
-        let mk = |key: &str, col: &str, unique: bool, nullable: bool, kind: &str| {
+        let mk = |key: &str, col: &str, seq: usize, unique: bool, nullable: bool, kind: &str| {
             vec![
                 Value::Text(table.to_string()),
                 Value::Int(if unique { 0 } else { 1 }),
                 Value::Text(key.to_string()),
-                Value::Int(1),
+                Value::Int(seq as i64),
                 Value::Text(col.to_string()),
                 Value::Text("A".into()),
                 Value::Int(n),
@@ -1170,11 +1191,14 @@ impl MyConn {
             ]
         };
         if let Some(pk) = t.columns.iter().find(|c| c.primary_key) {
-            rows.push(mk("PRIMARY", &pk.name, true, false, "HASH"));
+            rows.push(mk("PRIMARY", &pk.name, 1, true, false, "HASH"));
         }
-        for (name, col, unique) in t.index_info() {
-            let nullable = t.columns.iter().find(|c| c.name == col).map_or(true, |c| !c.not_null);
-            rows.push(mk(&name, &col, unique, nullable, "BTREE"));
+        for (name, cols, unique, primary) in t.index_info() {
+            let key = if primary { "PRIMARY".to_string() } else { name };
+            for (i, col) in cols.iter().enumerate() {
+                let nullable = t.columns.iter().find(|c| c.name == *col).map_or(true, |c| !c.not_null);
+                rows.push(mk(&key, col, i + 1, unique, nullable, "BTREE"));
+            }
         }
         let names = [
             "Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality",
@@ -1349,7 +1373,7 @@ impl MyConn {
         };
         let is_dialect = matches!(
             first.as_str(),
-            "use" | "set" | "show" | "describe" | "desc" | "lock" | "unlock" | "flush" | "savepoint" | "release" | "kill" | "do"
+            "use" | "set" | "show" | "describe" | "desc" | "lock" | "unlock" | "flush" | "kill" | "do"
         ) || (first == "explain");
         if is_dialect {
             if toks.iter().any(|t| matches!(t, Token::Param(_))) {
@@ -1546,12 +1570,13 @@ fn build_info_schema(m: &mut Database, db: &Database, schema: &str) {
             Value::Null, Value::Null, Value::Null, t("utf8mb4_general_ci"), Value::Null, t(""), t(""),
         ]);
         let idx = tb.index_info();
+        let pkc = tb.primary_columns();
         for (pos, c) in tb.columns.iter().enumerate() {
-            let key = if c.primary_key {
+            let key = if pkc.contains(&c.name) {
                 "PRI"
-            } else if idx.iter().any(|i| i.2 && i.1 == c.name) {
+            } else if idx.iter().any(|i| i.2 && i.1.len() == 1 && i.1[0] == c.name) {
                 "UNI"
-            } else if idx.iter().any(|i| i.1 == c.name) {
+            } else if idx.iter().any(|i| i.1[0] == c.name) {
                 "MUL"
             } else {
                 ""
@@ -1587,17 +1612,41 @@ fn build_info_schema(m: &mut Database, db: &Database, schema: &str) {
                 krows.push(vec![t("def"), s(), t(&cname), t("def"), s(), t(&tb.name), t(&c.name), Value::Int(1), Value::Int(1), s(), t(pt), t(pc)]);
                 tcrows.push(vec![t("def"), s(), t(&cname), s(), t(&tb.name), t("FOREIGN KEY"), t("YES")]);
                 rcrows.push(vec![t("def"), s(), t(&cname), t("def"), s(), t("PRIMARY"), t("NONE"), t("RESTRICT"), t("RESTRICT"), t(&tb.name), t(pt)]);
+                if let Some(r) = rcrows.last_mut() {
+                    r[7] = t(c.fk_actions[1].sql());
+                    r[8] = t(c.fk_actions[0].sql());
+                }
             }
         }
-        for (name, col, unique) in idx {
-            let nullable = tb.columns.iter().find(|c| c.name == col).map_or(true, |c| !c.not_null);
-            srows.push(stat_row(schema, &tb.name, &name, &col, !unique, nullable, n));
+        for (name, cols, unique, primary) in idx {
+            let name = if primary { "PRIMARY".to_string() } else { name };
+            for (i, col) in cols.iter().enumerate() {
+                let nullable = tb.columns.iter().find(|c| c.name == *col).map_or(true, |c| !c.not_null);
+                let mut r = stat_row(schema, &tb.name, &name, col, !unique, nullable, n);
+                r[6] = Value::Int(i as i64 + 1);
+                srows.push(r);
+                if unique {
+                    krows.push(vec![t("def"), s(), t(&name), t("def"), s(), t(&tb.name), t(col), Value::Int(i as i64 + 1), Value::Null, Value::Null, Value::Null, Value::Null]);
+                }
+            }
             if unique {
-                krows.push(vec![t("def"), s(), t(&name), t("def"), s(), t(&tb.name), t(&col), Value::Int(1), Value::Null, Value::Null, Value::Null, Value::Null]);
-                tcrows.push(vec![t("def"), s(), t(&name), s(), t(&tb.name), t("UNIQUE"), t("YES")]);
+                tcrows.push(vec![t("def"), s(), t(&name), s(), t(&tb.name), t(if primary { "PRIMARY KEY" } else { "UNIQUE" }), t("YES")]);
             }
         }
     }
+    let mut vrows = vec![];
+    for v in db.view_names() {
+        trows.push(vec![
+            t("def"), s(), t(&v), t("VIEW"), Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null,
+            Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null,
+            Value::Null, t("VIEW"),
+        ]);
+        vrows.push(vec![
+            t("def"), s(), t(&v), Value::Text(backticks(&db.view_sql(&v).unwrap_or_default())), t("NONE"), t("NO"), t("root@%"),
+            t("DEFINER"), t("utf8mb4"), t("utf8mb4_general_ci"),
+        ]);
+    }
+    put(m, "views", vrows);
     put(m, "tables", trows);
     put(m, "columns", crows);
     put(m, "statistics", srows);
@@ -2051,14 +2100,19 @@ fn mysql_ddl(t: &crate::engine::Table) -> String {
     if let Some(pk) = t.columns.iter().find(|c| c.primary_key) {
         lines.push(format!("  PRIMARY KEY (`{}`)", pk.name));
     }
-    for (name, col, unique) in t.index_info() {
-        lines.push(format!("  {}KEY `{}` (`{}`)", if unique { "UNIQUE " } else { "" }, name, col));
+    for (name, cols, unique, primary) in t.index_info() {
+        let cols = cols.iter().map(|c| format!("`{}`", c)).collect::<Vec<_>>().join(",");
+        if primary {
+            lines.push(format!("  PRIMARY KEY ({})", cols));
+        } else {
+            lines.push(format!("  {}KEY `{}` ({})", if unique { "UNIQUE " } else { "" }, name, cols));
+        }
     }
     for c in &t.columns {
         if let Some((pt, pc)) = &c.references {
             lines.push(format!(
-                "  CONSTRAINT `{}_{}_fkey` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`)",
-                t.name, c.name, c.name, pt, pc
+                "  CONSTRAINT `{}_{}_fkey` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`){}",
+                t.name, c.name, c.name, pt, pc, crate::ast::fk_actions_sql(&c.fk_actions)
             ));
         }
     }
@@ -2082,6 +2136,23 @@ fn mysql_ddl(t: &crate::engine::Table) -> String {
         lines.join(",\n"),
         ai
     )
+}
+
+/// Ganti "ident" gaya PostgreSQL menjadi `ident` gaya MySQL (di luar string '...').
+fn backticks(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut in_str = false;
+    for c in sql.chars() {
+        match c {
+            '\'' => {
+                in_str = !in_str;
+                out.push(c);
+            }
+            '"' if !in_str => out.push('`'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn like_ci(s: &str, pat: &str) -> bool {

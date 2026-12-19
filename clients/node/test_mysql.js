@@ -9,8 +9,8 @@ function cek(kondisi, pesan) {
 (async () => {
   const conn = await mysql.createConnection({
     host: process.env.AXERA_HOST || '127.0.0.1',
-    port: Number(process.env.AXERA_MYSQL_PORT || 3306),
-    user: process.env.AXERA_USER || 'root',
+    port: Number(process.env.AXERA_MYSQL_PORT || 7306),
+    user: process.env.AXERA_USER || 'axera',
     password: process.env.AXERA_PASSWORD || '',
     database: 'app',
     decimalNumbers: false,

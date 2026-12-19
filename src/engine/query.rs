@@ -23,20 +23,6 @@ impl<'p> Scope<'p> {
     }
 }
 
-/// Kunci untuk mencocokkan nilai antar tipe (1 = 1.0 = 1.00).
-fn join_key(v: &Value) -> Key {
-    match v {
-        Value::Int(i) => Key::Dec(*i as i128, 0),
-        Value::Decimal(d) => {
-            let n = d.normalize();
-            Key::Dec(n.m, n.s)
-        }
-        Value::Float(f) if f.fract() == 0.0 && f.abs() < 1e18 => Key::Dec(*f as i128, 0),
-        Value::Date(d) => Key::Ts(*d as i64 * crate::datetime::MICROS_PER_DAY),
-        v => v.key(),
-    }
-}
-
 /// Ubah hasil query menjadi tabel sementara.
 fn result_to_table(name: &str, r: QueryResult) -> Table {
     let cols: Vec<Column> = r
@@ -51,6 +37,7 @@ fn result_to_table(name: &str, r: QueryResult) -> Table {
             auto_increment: false,
             default: None,
             references: None,
+                fk_actions: Default::default(),
         })
         .collect();
     let mut t = Table::new(0, name.to_string(), cols);
@@ -87,6 +74,44 @@ fn shift(e: &Expr, by: usize) -> Expr {
 fn and_all(es: Vec<Expr>) -> Option<Expr> {
     es.into_iter()
         .reduce(|a, b| Expr::Binary(Box::new(a), BinOp::And, Box::new(b)))
+}
+
+/// Query satu tabel: kualifikasi `x.kolom` harus nama tabel atau aliasnya.
+/// (Tanpa ini `a.id` dari query luar diam-diam terikat ke kolom `id` tabel dalam.)
+fn check_qualifiers(s: &Select) -> Result<(), DbError> {
+    let tname = s.from.as_deref().unwrap_or("");
+    let alias = s.from_ref.as_ref().map(|r| r.visible_name()).unwrap_or(tname);
+    let ok = |q: &str| {
+        let q = q.rsplit_once('.').map(|(_, t)| t).unwrap_or(q); // skema.tabel
+        q == alias || q == tname || plain_name(tname) == q
+    };
+    let mut bad: Option<String> = None;
+    let mut check = |e: &Expr| {
+        e.visit(&mut |x| {
+            if let Expr::Column(n) = x {
+                if let Some((q, _)) = n.rsplit_once('.') {
+                    if !ok(q) && bad.is_none() {
+                        bad = Some(n.clone());
+                    }
+                }
+            }
+        })
+    };
+    for it in &s.items {
+        if let SelectItem::Expr(e, _) = it {
+            check(e);
+        }
+    }
+    for e in s.filter.iter().chain(s.having.iter()).chain(s.group_by.iter()) {
+        check(e);
+    }
+    for o in &s.order_by {
+        check(&o.expr);
+    }
+    match bad {
+        Some(n) => Err(DbError::new("42703", format!("kolom \"{}\" tidak ada", n))),
+        None => Ok(()),
+    }
 }
 
 fn passes(filter: &Option<Expr>, row: &[Value]) -> Result<bool, DbError> {
@@ -233,6 +258,19 @@ impl Database {
         scope: &Scope,
         describe: bool,
     ) -> Result<(), DbError> {
+        self.resolve_subqueries_ext(e, tx, scope, describe, false)
+    }
+
+    /// `keep_correlated`: subquery yang merujuk kolom luar (error 42703) dibiarkan
+    /// apa adanya untuk dievaluasi per baris oleh `run_correlated`.
+    pub(super) fn resolve_subqueries_ext(
+        &self,
+        e: &mut Expr,
+        tx: TxId,
+        scope: &Scope,
+        describe: bool,
+        keep_correlated: bool,
+    ) -> Result<(), DbError> {
         let mut err = None;
         e.rewrite(&mut |x| {
             if err.is_some() {
@@ -264,6 +302,20 @@ impl Database {
                         if r.columns.as_ref().map_or(0, |c| c.len()) != 1 {
                             return Err(DbError::new("42601", "subquery IN harus menghasilkan tepat satu kolom"));
                         }
+                        if r.rows.len() > 1000 {
+                            // hasil besar: himpunan hash (O(1) per baris) daripada daftar literal
+                            let mut keys = HashSet::with_capacity(r.rows.len());
+                            let mut has_null = false;
+                            for row in &r.rows {
+                                if row[0].is_null() {
+                                    has_null = true;
+                                } else {
+                                    keys.insert(join_key(&row[0]));
+                                }
+                            }
+                            let set = KeySet { keys, has_null, exists: false };
+                            return Ok(Some(Expr::InSet(lhs.clone(), std::sync::Arc::new(set), *neg)));
+                        }
                         let mut seen = HashSet::new();
                         let list: Vec<Expr> = r
                             .rows
@@ -289,6 +341,7 @@ impl Database {
             match r {
                 Ok(Some(n)) => *x = n,
                 Ok(None) => {}
+                Err(e) if keep_correlated && e.code == "42703" => {}
                 Err(e) => err = Some(e),
             }
         });
@@ -318,7 +371,7 @@ impl Database {
         }
         for e in exprs {
             if e.has_subquery() {
-                self.resolve_subqueries(e, tx, scope, describe)?;
+                self.resolve_subqueries_ext(e, tx, scope, describe, true)?;
             }
         }
         Ok(())
@@ -333,10 +386,20 @@ impl Database {
 
     fn run_core(&self, s: &Select, tx: TxId, scope: &Scope, describe: bool) -> Result<QueryResult, DbError> {
         let mut s: Cow<Select> = Cow::Borrowed(s);
+        if !self.views.is_empty() {
+            self.expand_views(&mut s, scope);
+        }
         if Self::select_has_subquery(&s) {
             self.resolve_select_subqueries(s.to_mut(), tx, scope, describe)?;
+            if Self::select_has_subquery(&s) {
+                // sisa subquery = berkorelasi (merujuk kolom query luar)
+                return self.run_correlated(&s, tx, scope, describe);
+            }
         }
         let simple = s.joins.is_empty() && s.from_ref.as_ref().map_or(true, |r| r.subquery.is_none());
+        if simple && s.from.is_some() && s.from.as_deref() != Some("__corr") {
+            check_qualifiers(&s)?;
+        }
         let temp;
         let table: Option<&Table> = if simple {
             match &s.from {
@@ -381,6 +444,36 @@ impl Database {
         }
         r.tag = format!("SELECT {}", r.rows.len());
         Ok(r)
+    }
+
+    /// Ganti rujukan VIEW di FROM/JOIN dengan subquery definisinya.
+    fn expand_views(&self, s: &mut Cow<Select>, scope: &Scope) {
+        let is_view = |n: &str| scope.get(n).is_none() && !self.tables.contains_key(n) && self.views.contains_key(n);
+        let needs = s.from_ref.as_ref().map_or(s.from.as_deref().map_or(false, |n| is_view(n)), |r| r.subquery.is_none() && is_view(&r.name))
+            || s.joins.iter().any(|j| j.table.subquery.is_none() && is_view(&j.table.name));
+        if !needs {
+            return;
+        }
+        let s = s.to_mut();
+        if s.from_ref.is_none() {
+            if let Some(n) = s.from.clone() {
+                s.from_ref = Some(TableRef { name: n, alias: None, subquery: None });
+            }
+        }
+        let fix = |r: &mut TableRef| {
+            if r.subquery.is_none() && is_view(&r.name) {
+                r.subquery = Some(Box::new(self.views[&r.name].query.clone()));
+                if r.alias.is_none() {
+                    r.alias = Some(r.name.clone());
+                }
+            }
+        };
+        if let Some(r) = s.from_ref.as_mut() {
+            fix(r);
+        }
+        for j in &mut s.joins {
+            fix(&mut j.table);
+        }
     }
 
     /// Bentuk tabel sementara dari FROM + JOIN.
@@ -574,7 +667,7 @@ impl Database {
                 _ => None,
             };
             let indexed = idx_col.map_or(false, |c| {
-                right_t.pk == Some(c) || right_t.indexes.iter().any(|i| i.col == c)
+                right_t.pk == Some(c) || right_t.indexes.iter().any(|i| i.single(c))
             });
             if indexed && !keep_right && cur.len().saturating_mul(8) < right_t.live.max(64) {
                 let c = idx_col.unwrap();
@@ -588,7 +681,7 @@ impl Database {
                             let slots: Vec<usize> = if right_t.pk == Some(c) {
                                 right_t.pk_index.get(&k0).copied().into_iter().collect()
                             } else {
-                                let idx = right_t.indexes.iter().find(|i| i.col == c).unwrap();
+                                let idx = right_t.indexes.iter().find(|i| i.single(c)).unwrap();
                                 idx.set
                                     .range((k0.clone(), 0)..=(k0.clone(), usize::MAX))
                                     .map(|(_, s)| *s)
@@ -1138,6 +1231,7 @@ impl Database {
                 auto_increment: false,
                 default: None,
                 references: None,
+                fk_actions: Default::default(),
             })
             .collect();
         let wins = std::mem::take(&mut lf.wins);
@@ -1203,5 +1297,655 @@ impl Database {
             tag: format!("SELECT {}", out_rows.len()),
             rows: out_rows,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subquery berkorelasi
+// ---------------------------------------------------------------------------
+
+/// Nama sumber (alias) dan kolom-kolom yang terlihat di dalam sebuah subquery
+/// (termasuk subquery bersarang di dalamnya).
+pub(super) struct InnerNames {
+    aliases: HashSet<String>,
+    columns: HashSet<String>,
+}
+
+fn dtype_of_value(v: &Value) -> Option<DataType> {
+    Some(match v {
+        Value::Null => return None,
+        Value::Int(_) => DataType::Int,
+        Value::Float(_) => DataType::Float,
+        Value::Text(_) => DataType::Text,
+        Value::Bool(_) => DataType::Bool,
+        Value::Decimal(_) => DataType::Decimal(crate::decimal::FREE),
+        Value::Date(_) => DataType::Date,
+        Value::Timestamp(_) => DataType::Timestamp,
+        Value::Interval(_) => DataType::Interval,
+    })
+}
+
+/// Cache hasil dan tipe kolom subquery berkorelasi.
+pub(super) struct CorrEval {
+    cache: Vec<HashMap<Vec<Key>, Value>>,
+    types: Vec<Option<DataType>>,
+}
+
+impl CorrEval {
+    pub(super) fn new(corr: &[Correlated]) -> CorrEval {
+        CorrEval { cache: (0..corr.len()).map(|_| HashMap::new()).collect(), types: vec![None; corr.len()] }
+    }
+
+    /// Definisi kolom `__sqN`.
+    pub(super) fn columns(&self, corr: &[Correlated]) -> Vec<Column> {
+        corr.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let t = if c.lhs.is_some() || matches!(c.node, Expr::Exists(..)) {
+                    Some(DataType::Bool)
+                } else {
+                    self.types[i]
+                };
+                Column {
+                    name: format!("__sq{}", i),
+                    dtype: t.unwrap_or(DataType::Text),
+                    not_null: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default: None,
+                    references: None,
+                    fk_actions: Default::default(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Subquery berkorelasi yang sudah diubah menjadi pencarian hash.
+pub(super) enum Decorrelated {
+    /// EXISTS: himpunan nilai kunci yang punya pasangan
+    Semi(HashSet<Key>),
+    /// subquery skalar beragregat: kunci -> nilai, plus nilai untuk himpunan kosong
+    Map(HashMap<Key, Value>, Value),
+}
+
+/// Satu subquery berkorelasi: node aslinya dan rujukan kolom luar di dalamnya.
+pub(super) struct Correlated {
+    node: Expr,
+    /// hasil dekorelasi (dihitung sekali untuk semua baris luar)
+    fast: Option<Decorrelated>,
+    /// sudah diganti `Expr::InSet` di ekspresi luar (tidak perlu kolom __sqN)
+    inlined: bool,
+    /// (nama kolom di subquery, indeks kolom di tabel luar)
+    refs: Vec<(String, usize)>,
+    /// sisi kiri `x IN (subquery)` yang sudah di-bind ke kolom luar
+    lhs: Option<Expr>,
+}
+
+impl Database {
+    fn collect_inner_names(&self, s: &Select, tx: TxId, scope: &Scope, out: &mut InnerNames) {
+        let mut refs: Vec<TableRef> = Vec::new();
+        match &s.from_ref {
+            Some(r) => refs.push(r.clone()),
+            None => {
+                if let Some(f) = &s.from {
+                    refs.push(TableRef { name: f.clone(), alias: None, subquery: None });
+                }
+            }
+        }
+        refs.extend(s.joins.iter().map(|j| j.table.clone()));
+        let cte_names: HashSet<&String> = s.ctes.iter().map(|(n, _)| n).collect();
+        for r in &refs {
+            out.aliases.insert(r.visible_name().to_string());
+            out.aliases.insert(r.name.clone());
+            let cols: Vec<String> = match &r.subquery {
+                Some(q) => {
+                    self.collect_inner_names(q, tx, scope, out);
+                    self.run_query(q, tx, scope, true)
+                        .ok()
+                        .and_then(|x| x.columns)
+                        .map(|c| c.into_iter().map(|(n, _)| n).collect())
+                        .unwrap_or_default()
+                }
+                None if cte_names.contains(&r.name) => s
+                    .ctes
+                    .iter()
+                    .find(|(n, _)| *n == r.name)
+                    .and_then(|(_, q)| self.run_query(q, tx, scope, true).ok())
+                    .and_then(|x| x.columns)
+                    .map(|c| c.into_iter().map(|(n, _)| n).collect())
+                    .unwrap_or_default(),
+                None => match scope.get(&r.name).or_else(|| self.tables.get(&r.name)) {
+                    Some(t) => t.columns.iter().map(|c| plain_name(&c.name).to_string()).collect(),
+                    None => self
+                        .views
+                        .get(&r.name)
+                        .and_then(|v| self.run_query(&v.query, tx, scope, true).ok())
+                        .and_then(|x| x.columns)
+                        .map(|c| c.into_iter().map(|(n, _)| n).collect())
+                        .unwrap_or_default(),
+                },
+            };
+            out.columns.extend(cols);
+        }
+        for (_, q) in &s.ctes {
+            self.collect_inner_names(q, tx, scope, out);
+        }
+        for (_, _, q) in &s.set_ops {
+            self.collect_inner_names(q, tx, scope, out);
+        }
+        let mut c = s.clone();
+        let mut subs = Vec::new();
+        c.for_each_expr_mut(&mut |e| match e {
+            Expr::Subquery(q) | Expr::Exists(q, _) | Expr::InSubquery(_, q, _) => subs.push((**q).clone()),
+            _ => {}
+        });
+        for q in &subs {
+            self.collect_inner_names(q, tx, scope, out);
+        }
+    }
+
+    /// SELECT dengan subquery berkorelasi: sumber data luar dibentuk dulu, lalu setiap
+    /// subquery dijalankan per baris (hasil di-cache per kombinasi nilai kolom luar)
+    /// dan disimpan sebagai kolom tambahan `__sqN`. Query luar kemudian dijalankan
+    /// ulang atas tabel sementara itu.
+    fn run_correlated(&self, s: &Select, tx: TxId, scope: &Scope, describe: bool) -> Result<QueryResult, DbError> {
+        if s.joins.iter().any(|j| j.on.as_ref().map_or(false, |e| e.has_subquery())) {
+            return Err(DbError::new("0A000", "subquery berkorelasi di JOIN ... ON belum didukung"));
+        }
+        // 1) sumber luar, disaring dengan bagian WHERE yang tidak berkorelasi
+        let (plain_where, corr_where): (Vec<Expr>, Vec<Expr>) = match &s.filter {
+            Some(f) => {
+                let mut cs = Vec::new();
+                split_and(f, &mut cs);
+                cs.into_iter().cloned().partition(|c| !c.has_subquery())
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let simple = s.joins.is_empty() && s.from_ref.as_ref().map_or(true, |r| r.subquery.is_none());
+        let mut base_sel = s.clone();
+        base_sel.filter = and_all(plain_where.clone());
+        let temp;
+        let base: &Table = if simple {
+            let n = s.from.as_ref().ok_or_else(|| DbError::new("42703", "kolom tidak dikenal"))?;
+            match scope.get(n) {
+                Some(t) => t,
+                None => self.table(n)?,
+            }
+        } else {
+            temp = self.build_from(&base_sel, tx, scope, describe)?;
+            &temp
+        };
+        let bcols: Vec<String> = base.columns.iter().map(|c| c.name.clone()).collect();
+        let (alias, tname) = match &s.from_ref {
+            Some(r) => (r.visible_name().to_string(), r.name.clone()),
+            None => (s.from.clone().unwrap_or_default(), s.from.clone().unwrap_or_default()),
+        };
+        let outer_idx = |n: &str| -> Option<usize> {
+            if simple {
+                match n.rsplit_once('.') {
+                    Some((q, c)) if q == alias || q == tname => bcols.iter().position(|b| b == c),
+                    Some(_) => None,
+                    None => bcols.iter().position(|b| b == n),
+                }
+            } else if n.contains('.') {
+                bcols.iter().position(|b| b == n)
+            } else {
+                let suf = format!(".{}", n);
+                let mut it = bcols.iter().enumerate().filter(|(_, b)| b.ends_with(&suf));
+                match (it.next(), it.next()) {
+                    (Some((i, _)), None) => Some(i),
+                    _ => None,
+                }
+            }
+        };
+
+        let plain_filter = match &base_sel.filter {
+            Some(f) if simple => Some(bind(f, &base.columns)?),
+            _ => None,
+        };
+        // perkiraan jumlah baris luar (berhenti menghitung setelah 2000)
+        let outer_rows = if plain_filter.is_none() {
+            base.row_count()
+        } else {
+            let mut n = 0usize;
+            base.for_each_match(tx, plain_filter.as_ref(), |_, _| {
+                n += 1;
+                Ok(n < 2000)
+            })?;
+            n
+        };
+
+        // 2) kumpulkan subquery berkorelasi, ganti dengan kolom __sqN
+        let mut outer = s.clone();
+        outer.filter = and_all(plain_where.into_iter().chain(corr_where).collect());
+        let corr = {
+            let mut exprs: Vec<&mut Expr> = Vec::new();
+            for it in &mut outer.items {
+                if let SelectItem::Expr(e, _) = it {
+                    exprs.push(e);
+                }
+            }
+            exprs.extend(outer.filter.iter_mut());
+            exprs.extend(outer.having.iter_mut());
+            for o in &mut outer.order_by {
+                exprs.push(&mut o.expr);
+            }
+            self.extract_correlated(exprs, &base.columns, &outer_idx, outer_rows, tx, scope)?
+        };
+        if corr.iter().all(|c| c.inlined) {
+            // semua subquery menjadi pencarian hash: jalankan query luar seperti biasa
+            return self.run_core(&outer, tx, scope, describe);
+        }
+
+        // 3) evaluasi per baris luar
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        if !describe {
+            base.for_each_match(tx, plain_filter.as_ref(), |_, r| {
+                rows.push(r.to_vec());
+                Ok(true)
+            })?;
+        }
+        let mut ev = CorrEval::new(&corr);
+        for row in &mut rows {
+            let extra = self.correlated_values(&corr, &mut ev, row, tx, scope)?;
+            row.extend(extra);
+        }
+
+        // 4) tabel sementara + kolom __sqN, lalu jalankan query luar di atasnya
+        let mut cols: Vec<Column> = base.columns.clone();
+        for c in &mut cols {
+            c.primary_key = false;
+            c.auto_increment = false;
+            c.not_null = false;
+            c.references = None;
+            c.default = None;
+        }
+        cols.extend(ev.columns(&corr));
+        let tmp_name = if simple { s.from.clone().unwrap_or_default() } else { "__corr".to_string() };
+        let mut t = Table::new(0, tmp_name.clone(), cols);
+        for (i, r) in rows.into_iter().enumerate() {
+            t.push_row(r, i as u64 + 1);
+        }
+        let mut sc = Scope { tables: HashMap::new(), parent: Some(scope) };
+        sc.tables.insert(tmp_name.clone(), t);
+        if !simple {
+            outer.from = Some(tmp_name);
+            outer.from_ref = None;
+            outer.joins.clear();
+            // WHERE yang sudah dipakai saat membentuk sumber diterapkan ulang (aman)
+        }
+        self.run_core(&outer, tx, &sc, describe)
+    }
+
+    /// Ambil subquery berkorelasi dari ekspresi-ekspresi `exprs` (diganti dengan
+    /// kolom `__sqN`). `outer_idx` memetakan nama kolom luar ke indeks di `base_cols`.
+    pub(super) fn extract_correlated(
+        &self,
+        mut exprs: Vec<&mut Expr>,
+        base_cols: &[Column],
+        outer_idx: &dyn Fn(&str) -> Option<usize>,
+        outer_rows: usize,
+        tx: TxId,
+        scope: &Scope,
+    ) -> Result<Vec<Correlated>, DbError> {
+        let is_corr = |e: &Expr| matches!(e, Expr::Subquery(_) | Expr::Exists(..) | Expr::InSubquery(..));
+        let mut corr: Vec<Correlated> = Vec::new();
+        let mut err: Option<DbError> = None;
+        for e in exprs.iter_mut() {
+            e.rewrite(&mut |x| {
+                if err.is_some() || !is_corr(x) {
+                    return;
+                }
+                let q = match x {
+                    Expr::Subquery(q) | Expr::Exists(q, _) | Expr::InSubquery(_, q, _) => q.clone(),
+                    _ => unreachable!(),
+                };
+                let mut inner = InnerNames { aliases: HashSet::new(), columns: HashSet::new() };
+                self.collect_inner_names(&q, tx, scope, &mut inner);
+                let mut refs: Vec<(String, usize)> = Vec::new();
+                let mut qq = (*q).clone();
+                qq.for_each_expr_mut(&mut |y| {
+                    if let Expr::Column(n) = y {
+                        let is_inner = match n.rsplit_once('.') {
+                            Some((a, _)) => inner.aliases.contains(a),
+                            None => inner.columns.contains(n.as_str()),
+                        };
+                        if !is_inner {
+                            if let Some(i) = outer_idx(n) {
+                                if !refs.iter().any(|(r, _)| r == n) {
+                                    refs.push((n.clone(), i));
+                                }
+                            }
+                        }
+                    }
+                });
+                let lhs = match x {
+                    Expr::InSubquery(l, _, _) => match bind(l, base_cols) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            err = Some(e);
+                            return;
+                        }
+                    },
+                    _ => None,
+                };
+                let i = corr.len();
+                corr.push(Correlated { node: x.clone(), fast: None, inlined: false, refs, lhs });
+                *x = Expr::Column(format!("__sq{}", i));
+            });
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        // dekorelasi hanya bila baris luar banyak; untuk sedikit baris, subquery per
+        // baris (yang biasanya memakai index) lebih murah daripada satu scan penuh
+        if outer_rows >= 2000 {
+            for c in &mut corr {
+                c.fast = self.try_decorrelate(c, tx, scope)?;
+            }
+        }
+        // EXISTS yang sudah jadi himpunan hash: tulis langsung di ekspresi luar
+        for (i, c) in corr.iter_mut().enumerate() {
+            if let (Some(Decorrelated::Semi(set)), Expr::Exists(_, neg)) = (&mut c.fast, &c.node) {
+                let ks = std::sync::Arc::new(KeySet { keys: std::mem::take(set), has_null: false, exists: true });
+                let ph = format!("__sq{}", i);
+                let refname = c.refs[0].0.clone();
+                let neg = *neg;
+                for e in exprs.iter_mut() {
+                    e.rewrite(&mut |x| {
+                        if matches!(x, Expr::Column(n) if *n == ph) {
+                            *x = Expr::InSet(Box::new(Expr::Column(refname.clone())), ks.clone(), neg);
+                        }
+                    });
+                }
+                c.inlined = true;
+            }
+        }
+        Ok(corr)
+    }
+
+    /// Pola umum `EXISTS (... WHERE x = luar.k AND ...)` dan
+    /// `(SELECT agg(..) ... WHERE x = luar.k AND ...)`: jalankan subquery sekali
+    /// (tanpa korelasi) lalu cocokkan lewat hash, bukan per baris luar.
+    fn try_decorrelate(&self, c: &Correlated, tx: TxId, scope: &Scope) -> Result<Option<Decorrelated>, DbError> {
+        if c.refs.len() != 1 || c.lhs.is_some() {
+            return Ok(None);
+        }
+        let q = match &c.node {
+            Expr::Exists(q, _) | Expr::Subquery(q) => q,
+            _ => return Ok(None),
+        };
+        let r = &c.refs[0].0;
+        if !q.set_ops.is_empty() || !q.ctes.is_empty() || q.limit.is_some() || q.offset.is_some() || q.from.is_none() && q.from_ref.is_none() {
+            return Ok(None);
+        }
+        let mentions = |e: &Expr| {
+            let mut e = e.clone();
+            let mut found = false;
+            walk_expr_deep(&mut e, &mut |x| {
+                if matches!(x, Expr::Column(n) if n == r) {
+                    found = true;
+                }
+            });
+            found
+        };
+        // rujukan luar hanya boleh muncul di satu konjungsi `x = luar` di WHERE
+        let mut q2 = (**q).clone();
+        let Some(f) = q2.filter.take() else { return Ok(None) };
+        let mut cs = Vec::new();
+        split_and(&f, &mut cs);
+        let mut key_expr: Option<Expr> = None;
+        let mut rest = Vec::new();
+        for cj in cs {
+            if let Expr::Binary(l, BinOp::Eq, rr) = cj {
+                let pick = match (&**l, &**rr) {
+                    (Expr::Column(n), other) | (other, Expr::Column(n)) if n == r && !mentions(other) => Some(other.clone()),
+                    _ => None,
+                };
+                if let (Some(k), None) = (pick, &key_expr) {
+                    key_expr = Some(k);
+                    continue;
+                }
+            }
+            rest.push(cj.clone());
+        }
+        let Some(k) = key_expr else { return Ok(None) };
+        if rest.iter().any(mentions)
+            || q2.items.iter().any(|it| matches!(it, SelectItem::Expr(e, _) if mentions(e)))
+            || q2.having.as_ref().map_or(false, mentions)
+            || q2.group_by.iter().any(mentions)
+            || q2.joins.iter().any(|j| j.on.as_ref().map_or(false, mentions) || j.table.subquery.is_some())
+        {
+            return Ok(None);
+        }
+        q2.filter = and_all(rest);
+        q2.order_by.clear();
+        match &c.node {
+            Expr::Exists(..) => {
+                // agregat tanpa GROUP BY selalu menghasilkan 1 baris: biarkan jalur umum
+                if !q2.group_by.is_empty() || q2.having.is_some() || q2.items.iter().any(|it| matches!(it, SelectItem::Expr(e, _) if contains_aggregate(e))) {
+                    return Ok(None);
+                }
+                q2.items = vec![SelectItem::Expr(k, None)];
+                q2.distinct = false;
+                let res = self.run_query(&q2, tx, scope, false)?;
+                let set = res.rows.iter().filter(|r| !r[0].is_null()).map(|r| join_key(&r[0])).collect();
+                Ok(Some(Decorrelated::Semi(set)))
+            }
+            _ => {
+                let item = match q2.items.as_slice() {
+                    [SelectItem::Expr(e, _)] if contains_aggregate(e) => e.clone(),
+                    _ => return Ok(None),
+                };
+                if !q2.group_by.is_empty() || q2.having.is_some() || q2.distinct {
+                    return Ok(None);
+                }
+                // nilai untuk himpunan kosong (count -> 0, sum -> NULL, ...)
+                let mut qe = q2.clone();
+                qe.filter = Some(Expr::Literal(Value::Bool(false)));
+                let empty = self
+                    .run_query(&qe, tx, scope, false)?
+                    .rows
+                    .into_iter()
+                    .next()
+                    .map(|mut r| r.remove(0))
+                    .unwrap_or(Value::Null);
+                q2.items = vec![SelectItem::Expr(k.clone(), None), SelectItem::Expr(item, None)];
+                q2.group_by = vec![k];
+                let res = self.run_query(&q2, tx, scope, false)?;
+                let mut m = HashMap::with_capacity(res.rows.len());
+                for mut row in res.rows {
+                    if row[0].is_null() {
+                        continue;
+                    }
+                    let v = row.pop().unwrap();
+                    m.insert(join_key(&row[0]), v);
+                }
+                Ok(Some(Decorrelated::Map(m, empty)))
+            }
+        }
+    }
+
+    /// Nilai semua subquery berkorelasi untuk satu baris luar (dengan cache).
+    pub(super) fn correlated_values(
+        &self,
+        corr: &[Correlated],
+        ev: &mut CorrEval,
+        row: &[Value],
+        tx: TxId,
+        scope: &Scope,
+    ) -> Result<Vec<Value>, DbError> {
+        let mut out = Vec::with_capacity(corr.len());
+        for (i, c) in corr.iter().enumerate() {
+            if c.inlined {
+                out.push(Value::Null);
+                continue;
+            }
+            if let Some(f) = &c.fast {
+                let ov = &row[c.refs[0].1];
+                let v = match (f, &c.node) {
+                    (Decorrelated::Semi(set), Expr::Exists(_, neg)) => {
+                        Value::Bool((!ov.is_null() && set.contains(&join_key(ov))) != *neg)
+                    }
+                    (Decorrelated::Map(m, empty), _) => {
+                        if ov.is_null() {
+                            empty.clone()
+                        } else {
+                            m.get(&join_key(ov)).cloned().unwrap_or_else(|| empty.clone())
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if ev.types[i].is_none() {
+                    ev.types[i] = dtype_of_value(&v);
+                }
+                out.push(v);
+                continue;
+            }
+            let mut key: Vec<Key> = c.refs.iter().map(|(_, j)| join_key(&row[*j])).collect();
+            if let Some(l) = &c.lhs {
+                key.push(join_key(&eval(l, row)?));
+            }
+            let v = match ev.cache[i].get(&key) {
+                Some(v) => v.clone(),
+                None => {
+                    let v = self.eval_correlated(c, row, tx, scope)?;
+                    ev.cache[i].insert(key, v.clone());
+                    v
+                }
+            };
+            if ev.types[i].is_none() {
+                ev.types[i] = dtype_of_value(&v);
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Jalankan satu subquery berkorelasi untuk satu baris luar.
+    fn eval_correlated(&self, c: &Correlated, row: &[Value], tx: TxId, scope: &Scope) -> Result<Value, DbError> {
+        let q = match &c.node {
+            Expr::Subquery(q) | Expr::Exists(q, _) | Expr::InSubquery(_, q, _) => q,
+            _ => unreachable!(),
+        };
+        let mut q = (**q).clone();
+        if !c.refs.is_empty() {
+            q.for_each_expr_mut(&mut |y| {
+                if let Expr::Column(n) = y {
+                    if let Some((_, j)) = c.refs.iter().find(|(r, _)| r == n) {
+                        *y = Expr::Literal(row[*j].clone());
+                    }
+                }
+            });
+        }
+        match &c.node {
+            Expr::Subquery(_) => {
+                let r = self.run_query(&q, tx, scope, false)?;
+                if r.columns.as_ref().map_or(0, |c| c.len()) != 1 {
+                    return Err(DbError::new("42601", "subquery skalar harus menghasilkan tepat satu kolom"));
+                }
+                if r.rows.len() > 1 {
+                    return Err(DbError::new("21000", "subquery skalar menghasilkan lebih dari satu baris"));
+                }
+                Ok(r.rows.into_iter().next().map(|mut row| row.remove(0)).unwrap_or(Value::Null))
+            }
+            Expr::Exists(_, neg) => {
+                if q.set_ops.is_empty() && q.group_by.is_empty() && q.having.is_none() {
+                    q.limit = Some(Expr::Literal(Value::Int(1)));
+                }
+                let r = self.run_query(&q, tx, scope, false)?;
+                Ok(Value::Bool(r.rows.is_empty() == *neg))
+            }
+            Expr::InSubquery(_, _, neg) => {
+                let r = self.run_query(&q, tx, scope, false)?;
+                if r.columns.as_ref().map_or(0, |c| c.len()) != 1 {
+                    return Err(DbError::new("42601", "subquery IN harus menghasilkan tepat satu kolom"));
+                }
+                let lhs = eval(c.lhs.as_ref().expect("lhs IN"), row)?;
+                if r.rows.is_empty() {
+                    return Ok(Value::Bool(*neg));
+                }
+                if lhs.is_null() {
+                    return Ok(Value::Null);
+                }
+                let k = join_key(&lhs);
+                let mut has_null = false;
+                for x in &r.rows {
+                    if x[0].is_null() {
+                        has_null = true;
+                    } else if join_key(&x[0]) == k {
+                        return Ok(Value::Bool(!*neg));
+                    }
+                }
+                Ok(if has_null { Value::Null } else { Value::Bool(*neg) })
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+
+/// Nilai subquery berkorelasi per slot untuk UPDATE/DELETE.
+pub(super) struct DmlExtra {
+    cols: Vec<Column>,
+    pub(super) values: Vec<(usize, Vec<Value>)>,
+}
+
+impl DmlExtra {
+    /// Kolom tabel ditambah kolom `__sqN`.
+    pub(super) fn columns(&self, base: &[Column]) -> Vec<Column> {
+        base.iter().cloned().chain(self.cols.iter().cloned()).collect()
+    }
+}
+
+pub(super) fn passes_ref(filter: Option<&Expr>, row: &[Value]) -> Result<bool, DbError> {
+    match filter {
+        None => Ok(true),
+        Some(f) => Ok(eval_cow(f, row)?.truthy() == Some(true)),
+    }
+}
+
+impl Database {
+    /// UPDATE/DELETE: selesaikan subquery biasa; bila ada yang berkorelasi dengan
+    /// tabel target, hitung nilainya per baris (slot) lebih dulu.
+    pub(super) fn prepare_dml_subqueries(
+        &self,
+        tx: TxId,
+        table: &str,
+        mut exprs: Vec<&mut Expr>,
+    ) -> Result<Option<DmlExtra>, DbError> {
+        let scope = Scope::default();
+        for e in exprs.iter_mut() {
+            if e.has_subquery() {
+                self.resolve_subqueries_ext(e, tx, &scope, false, true)?;
+            }
+        }
+        if !exprs.iter().any(|e| e.has_subquery()) {
+            return Ok(None);
+        }
+        let t = self.table(table)?;
+        let tname = t.name.clone();
+        let bcols: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+        let outer_idx = |n: &str| -> Option<usize> {
+            match n.rsplit_once('.') {
+                Some((q, c)) if q == tname || q.ends_with(&format!(".{}", tname)) => bcols.iter().position(|b| b == c),
+                Some(_) => None,
+                None => bcols.iter().position(|b| b == n),
+            }
+        };
+        let corr = self.extract_correlated(exprs, &t.columns, &outer_idx, t.row_count(), tx, &scope)?;
+        if corr.iter().all(|c| c.inlined) {
+            return Ok(None);
+        }
+        let mut ev = CorrEval::new(&corr);
+        let mut values = Vec::new();
+        for s in 0..t.rows.len() {
+            if let Some(row) = t.visible(s, tx) {
+                let v = self.correlated_values(&corr, &mut ev, row, tx, &scope)?;
+                values.push((s, v));
+            }
+        }
+        Ok(Some(DmlExtra { cols: ev.columns(&corr), values }))
     }
 }

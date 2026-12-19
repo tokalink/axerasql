@@ -1,8 +1,8 @@
 <?php
 // Uji AxeraSQL lewat protokol MySQL: mysqli (prepared biner) dan PDO MySQL.
 $host = getenv('AXERA_HOST') ?: '127.0.0.1';
-$port = (int)(getenv('AXERA_MYSQL_PORT') ?: 3306);
-$user = getenv('AXERA_USER') ?: 'root';
+$port = (int)(getenv('AXERA_MYSQL_PORT') ?: 7306);
+$user = getenv('AXERA_USER') ?: 'axera';
 $pass = getenv('AXERA_PASSWORD') ?: '';
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 function cek($kondisi, $pesan) { if (!$kondisi) { fwrite(STDERR, "GAGAL: $pesan\n"); exit(1); } echo "ok  $pesan\n"; }

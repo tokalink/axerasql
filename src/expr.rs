@@ -74,6 +74,20 @@ pub(crate) fn resolve_column(cols: &[Column], name: &str) -> Result<usize, DbErr
     }
 }
 
+/// Kunci untuk mencocokkan nilai antar tipe (1 = 1.0 = 1.00).
+pub(crate) fn join_key(v: &Value) -> Key {
+    match v {
+        Value::Int(i) => Key::Dec(*i as i128, 0),
+        Value::Decimal(d) => {
+            let n = d.normalize();
+            Key::Dec(n.m, n.s)
+        }
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 1e18 => Key::Dec(*f as i128, 0),
+        Value::Date(d) => Key::Ts(*d as i64 * crate::datetime::MICROS_PER_DAY),
+        v => v.key(),
+    }
+}
+
 /// Nama tampilan kolom (tanpa kualifikasi tabel).
 pub(crate) fn plain_name(n: &str) -> &str {
     n.rsplit_once('.').map(|(_, c)| c).unwrap_or(n)
@@ -550,6 +564,19 @@ pub fn eval_cow<'a>(e: &'a Expr, row: &'a [Value]) -> Result<Cow<'a, Value>, DbE
                 Value::Bool(*neg)
             }
         }
+        Expr::InSet(x, set, neg) => {
+            let v = eval_cow(x, row)?;
+            if v.is_null() {
+                return Ok(Cow::Owned(if set.exists { Value::Bool(*neg) } else { Value::Null }));
+            }
+            if set.keys.contains(&join_key(&v)) {
+                Value::Bool(!neg)
+            } else if set.has_null && !set.exists {
+                Value::Null
+            } else {
+                Value::Bool(*neg)
+            }
+        }
         Expr::Like(l, r, neg) => {
             let (a, b) = (eval_cow(l, row)?, eval_cow(r, row)?);
             match (&*a, &*b) {
@@ -984,12 +1011,12 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
             .find(|v| !v.is_null())
             .unwrap_or(Value::Null),
         "concat" => Value::Text(vals.iter().filter_map(|v| v.to_text()).collect()),
-        "current_user" | "session_user" | "user" | "current_role" => Value::Text("postgres".into()),
+        "current_user" | "session_user" | "user" | "current_role" => Value::Text(crate::catalog::session_user()),
         "current_database" | "current_catalog" => Value::Text("axerasql".into()),
         "current_schema" => Value::Text("public".into()),
         "pg_backend_pid" => Value::Int(std::process::id() as i64),
         "version" => Value::Text(format!(
-            "PostgreSQL 16.0 (AxeraSQL {})",
+            "AxeraSQL {} (kompatibel PostgreSQL 16.0 & MySQL 8.0)",
             env!("CARGO_PKG_VERSION")
         )),
         // Fungsi gaya MySQL; nilai per-sesi diganti oleh lapisan protokol MySQL.
@@ -1000,6 +1027,9 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
         },
         "__uservar" => Value::Null,
         "connection_id" | "last_insert_id" | "found_rows" | "row_count" => Value::Int(0),
+        "axera_is_standby" | "pg_is_in_recovery" => Value::Bool(crate::repl::is_standby()),
+        "axera_role" => Value::Text(crate::repl::role_name().into()),
+        "axera_ha_status" => Value::Text(crate::repl::status_text()),
         "uuid" | "gen_random_uuid" => {
             let mut b = crate::auth::random_bytes(16);
             b[6] = (b[6] & 0x0f) | 0x40;
@@ -1047,7 +1077,7 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
             }
         },
         Expr::Neg(x) => expr_type(x, cols),
-        Expr::Not(_) | Expr::IsNull(..) | Expr::InList(..) | Expr::Like(..) => DataType::Bool,
+        Expr::Not(_) | Expr::IsNull(..) | Expr::InList(..) | Expr::InSet(..) | Expr::Like(..) => DataType::Bool,
         Expr::CountStar => DataType::Int,
         Expr::Cast(_, t) => *t,
         Expr::Case(_, whens, els) => {
@@ -1068,6 +1098,7 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "week" | "datediff"
                 | "pg_backend_pid" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
                 | "unix_timestamp" => DataType::Int,
+                "axera_is_standby" | "pg_is_in_recovery" => DataType::Bool,
                 "__sysvar" => match args.first() {
                     Some(Expr::Literal(Value::Text(n))) if matches!(crate::mysqlwire::sysvar(n), Some(Value::Int(_))) => DataType::Int,
                     _ => DataType::Text,
@@ -1154,9 +1185,9 @@ pub(crate) enum OutSpec {
 
 #[derive(Clone)]
 pub(crate) struct Acc {
-    count: i64,
-    sum: Value,
-    best: Value,
+    pub(crate) count: i64,
+    pub(crate) sum: Value,
+    pub(crate) best: Value,
     /// nilai unik (COUNT/SUM/AVG DISTINCT)
     set: Option<Box<HashMap<Key, Value>>>,
     /// potongan teks untuk string_agg / group_concat
@@ -1407,7 +1438,7 @@ pub(crate) struct AggCtx<'a> {
 
 /// Hasil agregasi sebagian (per thread), nanti digabung.
 pub(crate) struct Partial {
-    index: HashMap<Key, usize>,
+    pub(crate) index: HashMap<Key, usize>,
     multi_index: HashMap<Vec<Key>, usize>,
     pub(crate) groups: Vec<(Vec<Value>, Vec<Acc>)>,
 }

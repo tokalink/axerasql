@@ -10,21 +10,34 @@ Pemakaian:
 
 Opsi server:
   --host <alamat>      default 127.0.0.1
-  --port <port>        port protokol PostgreSQL (default 5433)
-  --mysql-port <port>  port protokol MySQL/MariaDB (default 3306)
+  --port <port>        port protokol PostgreSQL (default 7432; alias --pg-port)
+  --mysql-port <port>  port protokol MySQL/MariaDB (default 7306)
   --no-mysql           matikan protokol MySQL/MariaDB
   --data <folder>      folder data (default ./data)
   --memory             tanpa file (data hilang saat server mati)
   --fsync              fsync setiap commit (paling aman, lebih lambat)
 
 Keamanan:
-  --user <nama>        nama user admin (default postgres)
+  --user <nama>        nama user admin (default axera)
   --password <pw>      password user admin; disimpan sebagai hash SCRAM-SHA-256
                        (wajib bila --host bukan localhost)
   --auth <mode>        scram (default) | password (cleartext, untuk klien lama)
   --max-connections N  batas koneksi bersamaan (default 500)
   --max-message MB     ukuran maksimum satu pesan/query (default 64)
   --log-queries        tampilkan setiap query (password disamarkan)
+
+High availability (replikasi + failover):
+  --repl-port <port>   aktifkan HA; port replikasi di --host (mis. 7544)
+  --repl-key <kunci>   kunci rahasia bersama semua node (min. 16 karakter);
+                       bisa juga lewat env AXERA_REPL_KEY (tidak terlihat di ps)
+  --peers a:p,b:p      alamat replikasi node lain
+  --standby            mulai sebagai standby (hanya saat belum ada file axerasql.ha)
+  --replica-of <a:p>   singkatan: --standby --peers <a:p>
+  --sync-replicas N    COMMIT menunggu N standby menyimpan data (default 0 = async)
+  --sync-timeout MS    batas tunggu sinkron, lalu sementara async (default 10000;
+                       0 = tunggu selamanya, nol kehilangan data)
+  --failover-after S   standby otomatis jadi primary bila primary hilang S detik
+                       (default 0 = manual lewat SELECT axera_promote())
 
 User lain dibuat lewat SQL:
   CREATE USER kasir WITH PASSWORD 'rahasia';
@@ -42,21 +55,28 @@ fn main() {
         return;
     }
     let mut host = "127.0.0.1".to_string();
-    let mut port = "5433".to_string();
-    let mut mysql_port: Option<String> = Some("3306".to_string());
+    let mut port = "7432".to_string();
+    let mut mysql_port: Option<String> = Some("7306".to_string());
     let mut data = PathBuf::from("./data");
     let mut memory = false;
     let mut fsync = false;
     let mut password: Option<String> = None;
-    let mut user = "postgres".to_string();
+    let mut user = axerasql::catalog::DEFAULT_ADMIN.to_string();
     let mut auth = pgwire::AuthMode::Scram;
     let mut limits = pgwire::Limits::default();
     let mut log_queries = false;
+    let mut repl_port: Option<String> = None;
+    let mut repl_key: Option<String> = std::env::var("AXERA_REPL_KEY").ok();
+    let mut peers: Vec<String> = Vec::new();
+    let mut start_standby = false;
+    let mut sync_replicas = 0usize;
+    let mut sync_timeout_ms = 10_000u64;
+    let mut failover_after = 0u64;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--host" => host = it.next().unwrap_or(host),
-            "--port" => port = it.next().unwrap_or(port),
+            "--port" | "--pg-port" => port = it.next().unwrap_or(port),
             "--mysql-port" => mysql_port = it.next(),
             "--no-mysql" => mysql_port = None,
             "--data" => data = it.next().map(PathBuf::from).unwrap_or(data),
@@ -85,6 +105,17 @@ fn main() {
                     .unwrap_or(limits.max_message)
             }
             "--log-queries" => log_queries = true,
+            "--repl-port" => repl_port = it.next(),
+            "--repl-key" => repl_key = it.next(),
+            "--peers" => peers.extend(it.next().unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
+            "--standby" => start_standby = true,
+            "--replica-of" => {
+                start_standby = true;
+                peers.extend(it.next());
+            }
+            "--sync-replicas" => sync_replicas = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--sync-timeout" => sync_timeout_ms = it.next().and_then(|v| v.parse().ok()).unwrap_or(sync_timeout_ms),
+            "--failover-after" => failover_after = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "-h" | "--help" => {
                 print!("{}", HELP);
                 return;
@@ -149,6 +180,36 @@ fn main() {
     shared
         .log_queries
         .store(log_queries, std::sync::atomic::Ordering::Relaxed);
+    if let Some(rp) = &repl_port {
+        let key = match &repl_key {
+            Some(k) if k.len() >= 16 => k.clone(),
+            _ => {
+                eprintln!("DITOLAK: HA butuh --repl-key (atau env AXERA_REPL_KEY) minimal 16 karakter, sama di semua node.");
+                std::process::exit(2);
+            }
+        };
+        if memory {
+            eprintln!("DITOLAK: HA butuh data di disk; jangan pakai --memory bersama --repl-port.");
+            std::process::exit(2);
+        }
+        let cfg = axerasql::repl::HaConfig {
+            listen: format!("{}:{}", host, rp),
+            key: axerasql::repl::derive_key(&key),
+            peers: peers.clone(),
+            start_standby,
+            sync_replicas,
+            sync_timeout: std::time::Duration::from_millis(sync_timeout_ms),
+            failover_after: std::time::Duration::from_secs(failover_after),
+            data_dir: Some(data.clone()),
+        };
+        if let Err(e) = axerasql::repl::start(cfg, shared.clone()) {
+            eprintln!("gagal mengaktifkan HA di port {}: {}", rp, e);
+            std::process::exit(1);
+        }
+    } else if !peers.is_empty() || start_standby {
+        eprintln!("DITOLAK: --peers/--standby/--replica-of butuh --repl-port.");
+        std::process::exit(2);
+    }
     if let Some(mp) = mysql_port {
         let addr = format!("{}:{}", host, mp);
         let sh = shared.clone();

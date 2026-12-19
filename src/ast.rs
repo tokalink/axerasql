@@ -83,6 +83,18 @@ pub enum Expr {
     InSubquery(Box<Expr>, Box<Select>, bool),
     /// [NOT] EXISTS (SELECT ...)
     Exists(Box<Select>, bool),
+    /// Keanggotaan himpunan hash hasil subquery (dibentuk executor, tidak pernah disimpan).
+    InSet(Box<Expr>, std::sync::Arc<KeySet>, bool),
+}
+
+/// Himpunan kunci untuk `Expr::InSet`.
+#[derive(Debug, PartialEq)]
+pub struct KeySet {
+    pub keys: std::collections::HashSet<crate::value::Key>,
+    /// subquery menghasilkan NULL (semantik IN: hasil NULL bila tidak ketemu)
+    pub has_null: bool,
+    /// semantik EXISTS: NULL di kiri = tidak ada pasangan (false), bukan NULL
+    pub exists: bool,
 }
 
 impl Expr {
@@ -94,7 +106,7 @@ impl Expr {
                 l.visit(f);
                 r.visit(f);
             }
-            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) => e.visit(f),
+            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) | Expr::InSet(e, _, _) => e.visit(f),
             Expr::InList(e, list, _) => {
                 e.visit(f);
                 for x in list {
@@ -140,7 +152,7 @@ impl Expr {
                 l.rewrite(f);
                 r.rewrite(f);
             }
-            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) => e.rewrite(f),
+            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::Cast(e, _) | Expr::InSet(e, _, _) => e.rewrite(f),
             Expr::InList(e, list, _) => {
                 e.rewrite(f);
                 for x in list {
@@ -248,7 +260,7 @@ pub enum ConflictAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnConflict {
     /// Kolom target konflik (None = constraint unik mana pun).
-    pub target: Option<String>,
+    pub target: Option<Vec<String>>,
     pub action: ConflictAction,
 }
 
@@ -259,6 +271,46 @@ pub fn is_aggregate_name(name: &str) -> bool {
             | "min_distinct" | "max_distinct" | "string_agg" | "group_concat" | "bool_and"
             | "bool_or" | "every"
     )
+}
+
+/// Aksi FOREIGN KEY saat baris induk dihapus/diubah.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FkAction {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl FkAction {
+    pub fn sql(self) -> &'static str {
+        match self {
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::Cascade => "CASCADE",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+        }
+    }
+}
+
+/// [ON DELETE, ON UPDATE]
+pub type FkActions = [FkAction; 2];
+
+/// Teks " ON DELETE x ON UPDATE y" (hanya yang bukan NO ACTION).
+pub fn fk_actions_sql(a: &FkActions) -> String {
+    let mut s = String::new();
+    if a[0] != FkAction::NoAction {
+        s.push_str(" ON DELETE ");
+        s.push_str(a[0].sql());
+    }
+    if a[1] != FkAction::NoAction {
+        s.push_str(" ON UPDATE ");
+        s.push_str(a[1].sql());
+    }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -273,6 +325,7 @@ pub struct ColumnDef {
     pub check: Option<Expr>,
     /// FOREIGN KEY: (tabel induk, kolom induk; None = primary key induk)
     pub references: Option<(String, Option<String>)>,
+    pub fk_actions: FkActions,
 }
 
 impl ColumnDef {
@@ -287,6 +340,7 @@ impl ColumnDef {
             default: None,
             check: None,
             references: None,
+            fk_actions: Default::default(),
         }
     }
 }
@@ -316,6 +370,7 @@ impl fmt::Display for ColumnDef {
             if let Some(col) = col {
                 write!(f, " ({})", quote_ident(col))?;
             }
+            write!(f, "{}", fk_actions_sql(&c.fk_actions))?;
         }
         Ok(())
     }
@@ -331,8 +386,8 @@ pub enum AlterAction {
     SetNotNull(String, bool),
     AlterType(String, DataType),
     AddCheck(Option<String>, Expr),
-    AddUnique(Option<String>, String),
-    AddForeignKey(String, String, Option<String>),
+    AddUnique(Option<String>, Vec<String>),
+    AddForeignKey(String, String, Option<String>, FkActions),
     DropConstraint(String, bool),
 }
 
@@ -408,6 +463,37 @@ pub struct Select {
     pub offset: Option<Expr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeyKind {
+    Primary,
+    Unique,
+    Index,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyDef {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub kind: KeyKind,
+}
+
+impl fmt::Display for KeyDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cols: Vec<String> = self.columns.iter().map(|c| quote_ident(c)).collect();
+        if let (Some(n), true) = (&self.name, self.kind != KeyKind::Index) {
+            write!(f, "CONSTRAINT {} ", quote_ident(n))?;
+        }
+        match self.kind {
+            KeyKind::Primary => write!(f, "PRIMARY KEY ({})", cols.join(", ")),
+            KeyKind::Unique => write!(f, "UNIQUE ({})", cols.join(", ")),
+            KeyKind::Index => match &self.name {
+                Some(n) => write!(f, "INDEX {} ({})", quote_ident(n), cols.join(", ")),
+                None => write!(f, "INDEX ({})", cols.join(", ")),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable {
@@ -415,16 +501,28 @@ pub enum Statement {
         columns: Vec<ColumnDef>,
         /// CHECK tingkat tabel: (nama constraint, ekspresi)
         checks: Vec<(String, Expr)>,
+        /// PRIMARY KEY/UNIQUE/INDEX tingkat tabel (multi-kolom atau bernama)
+        keys: Vec<KeyDef>,
         if_not_exists: bool,
     },
     DropTable {
         name: String,
         if_exists: bool,
     },
+    CreateView {
+        name: String,
+        columns: Vec<String>,
+        query: Box<Select>,
+        or_replace: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
     CreateIndex {
         name: String,
         table: String,
-        column: String,
+        columns: Vec<String>,
         if_not_exists: bool,
         unique: bool,
     },
@@ -473,6 +571,12 @@ pub enum Statement {
     },
     Checkpoint,
     Deallocate(Option<String>),
+    /// SAVEPOINT nama
+    Savepoint(String),
+    /// RELEASE [SAVEPOINT] nama
+    ReleaseSavepoint(String),
+    /// ROLLBACK TO [SAVEPOINT] nama
+    RollbackTo(String),
     CreateUser {
         name: String,
         /// Password teks biasa, atau verifier "SCRAM-SHA-256$..." (dari WAL).
@@ -679,6 +783,24 @@ impl fmt::Display for Expr {
             Expr::Like(l, r, neg) => {
                 write!(f, "({} {}LIKE {})", l, if *neg { "NOT " } else { "" }, r)
             }
+            Expr::InSet(e, s, neg) => {
+                write!(f, "({} {}IN (/* {} nilai */))", e, if *neg { "NOT " } else { "" }, s.keys.len())
+            }
+            Expr::Function(name, args) if name == "__window" => fmt_window(f, args),
+            Expr::Function(name, args) if name == "__sysvar" || name == "__uservar" => {
+                let v = match args.first() {
+                    Some(Expr::Literal(Value::Text(v))) => v.as_str(),
+                    _ => "",
+                };
+                write!(f, "{}{}", if name == "__sysvar" { "@@" } else { "@" }, v)
+            }
+            Expr::Function(name, args) if name == "__distinct_from" && args.len() == 2 => {
+                write!(f, "({} IS DISTINCT FROM {})", args[0], args[1])
+            }
+            Expr::Function(name, args) if name == "default" && args.is_empty() => write!(f, "DEFAULT"),
+            Expr::Function(name, args) if name.ends_with("_distinct") && args.len() == 1 => {
+                write!(f, "{}(DISTINCT {})", name.trim_end_matches("_distinct"), args[0])
+            }
             Expr::Function(name, args) => {
                 write!(f, "{}(", name)?;
                 for (i, x) in args.iter().enumerate() {
@@ -704,12 +826,175 @@ impl fmt::Display for Expr {
                 }
                 write!(f, " END)")
             }
-            Expr::Subquery(_) => write!(f, "(SELECT ...)"),
-            Expr::InSubquery(e, _, neg) => {
-                write!(f, "({} {}IN (SELECT ...))", e, if *neg { "NOT " } else { "" })
+            Expr::Subquery(q) => write!(f, "({})", q),
+            Expr::InSubquery(e, q, neg) => {
+                write!(f, "({} {}IN ({}))", e, if *neg { "NOT " } else { "" }, q)
             }
-            Expr::Exists(_, neg) => write!(f, "({}EXISTS (SELECT ...))", if *neg { "NOT " } else { "" }),
+            Expr::Exists(q, neg) => write!(f, "({}EXISTS ({}))", if *neg { "NOT " } else { "" }, q),
         }
+    }
+}
+
+fn fmt_window(f: &mut fmt::Formatter<'_>, a: &[Expr]) -> fmt::Result {
+    let int = |e: Option<&Expr>| match e {
+        Some(Expr::Literal(Value::Int(n))) => *n as usize,
+        _ => 0,
+    };
+    let name = match a.first() {
+        Some(Expr::Literal(Value::Text(n))) => n.as_str(),
+        _ => "?",
+    };
+    let frame = int(a.get(1));
+    let na = int(a.get(2));
+    let mut p = 3;
+    if name == "count_star" {
+        write!(f, "count(*)")?;
+    } else {
+        write!(f, "{}(", name)?;
+        for (i, x) in a[p..p + na].iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", x)?;
+        }
+        write!(f, ")")?;
+    }
+    p += na;
+    let np = int(a.get(p));
+    p += 1;
+    write!(f, " OVER (")?;
+    if np > 0 {
+        write!(f, "PARTITION BY ")?;
+        for (i, x) in a[p..p + np].iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", x)?;
+        }
+    }
+    p += np;
+    let no = int(a.get(p));
+    p += 1;
+    if no > 0 {
+        write!(f, "{}ORDER BY ", if np > 0 { " " } else { "" })?;
+        for k in 0..no {
+            if k > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{}", a[p + 2 * k])?;
+            if matches!(a.get(p + 2 * k + 1), Some(Expr::Literal(Value::Bool(true)))) {
+                write!(f, " DESC")?;
+            }
+        }
+    }
+    match frame {
+        1 => write!(f, " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")?,
+        2 => write!(f, " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")?,
+        _ => {}
+    }
+    write!(f, ")")
+}
+
+impl fmt::Display for TableRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.subquery {
+            Some(q) => write!(f, "({})", q)?,
+            None => write!(f, "{}", quote_ident(&self.name))?,
+        }
+        if let Some(a) = &self.alias {
+            write!(f, " AS {}", quote_ident(a))?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Select {
+    /// SQL lengkap (dipakai untuk definisi VIEW).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.ctes.is_empty() {
+            write!(f, "WITH ")?;
+            for (i, (n, q)) in self.ctes.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{} AS ({})", quote_ident(n), q)?;
+            }
+            write!(f, " ")?;
+        }
+        write!(f, "SELECT ")?;
+        if self.distinct {
+            write!(f, "DISTINCT ")?;
+        }
+        for (i, it) in self.items.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            match it {
+                SelectItem::Wildcard => write!(f, "*")?,
+                SelectItem::QualifiedWildcard(q) => write!(f, "{}.*", quote_ident(q))?,
+                SelectItem::Expr(e, None) => write!(f, "{}", e)?,
+                SelectItem::Expr(e, Some(a)) => write!(f, "{} AS {}", e, quote_ident(a))?,
+            }
+        }
+        match (&self.from_ref, &self.from) {
+            (Some(r), _) => write!(f, " FROM {}", r)?,
+            (None, Some(t)) => write!(f, " FROM {}", quote_ident(t))?,
+            _ => {}
+        }
+        for j in &self.joins {
+            let k = match j.kind {
+                JoinKind::Inner => "INNER JOIN",
+                JoinKind::Left => "LEFT JOIN",
+                JoinKind::Right => "RIGHT JOIN",
+                JoinKind::Full => "FULL JOIN",
+                JoinKind::Cross => "CROSS JOIN",
+            };
+            write!(f, " {} {}", k, j.table)?;
+            if let Some(on) = &j.on {
+                write!(f, " ON {}", on)?;
+            } else if j.kind != JoinKind::Cross {
+                write!(f, " ON TRUE")?;
+            }
+        }
+        if let Some(w) = &self.filter {
+            write!(f, " WHERE {}", w)?;
+        }
+        if !self.group_by.is_empty() {
+            write!(f, " GROUP BY ")?;
+            for (i, g) in self.group_by.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", g)?;
+            }
+        }
+        if let Some(h) = &self.having {
+            write!(f, " HAVING {}", h)?;
+        }
+        for (op, all, q) in &self.set_ops {
+            let o = match op {
+                SetOp::Union => "UNION",
+                SetOp::Intersect => "INTERSECT",
+                SetOp::Except => "EXCEPT",
+            };
+            write!(f, " {}{} {}", o, if *all { " ALL" } else { "" }, q)?;
+        }
+        if !self.order_by.is_empty() {
+            write!(f, " ORDER BY ")?;
+            for (i, o) in self.order_by.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}{}", o.expr, if o.desc { " DESC" } else { "" })?;
+            }
+        }
+        if let Some(l) = &self.limit {
+            write!(f, " LIMIT {}", l)?;
+        }
+        if let Some(o) = &self.offset {
+            write!(f, " OFFSET {}", o)?;
+        }
+        Ok(())
     }
 }
 
@@ -717,13 +1002,16 @@ impl fmt::Display for Statement {
     /// Hanya statement yang mengubah data yang perlu dikonversi (untuk WAL).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Statement::CreateTable { name, columns, checks, .. } => {
+            Statement::CreateTable { name, columns, checks, keys, .. } => {
                 write!(f, "CREATE TABLE {} (", quote_ident(name))?;
                 for (i, c) in columns.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
                     write!(f, "{}", c)?;
+                }
+                for k in keys {
+                    write!(f, ", {}", k)?;
                 }
                 for (n, e) in checks {
                     write!(f, ", CONSTRAINT {} CHECK ({})", quote_ident(n), e)?;
@@ -796,16 +1084,19 @@ impl fmt::Display for Statement {
                         Some(n) => write!(f, "ADD CONSTRAINT {} CHECK ({})", quote_ident(n), e),
                         None => write!(f, "ADD CHECK ({})", e),
                     },
-                    AlterAction::AddUnique(n, c) => match n {
-                        Some(n) => write!(f, "ADD CONSTRAINT {} UNIQUE ({})", quote_ident(n), quote_ident(c)),
-                        None => write!(f, "ADD UNIQUE ({})", quote_ident(c)),
-                    },
-                    AlterAction::AddForeignKey(c, t, pc) => {
+                    AlterAction::AddUnique(n, c) => {
+                        let c = c.iter().map(|x| quote_ident(x)).collect::<Vec<_>>().join(", ");
+                        match n {
+                            Some(n) => write!(f, "ADD CONSTRAINT {} UNIQUE ({})", quote_ident(n), c),
+                            None => write!(f, "ADD UNIQUE ({})", c),
+                        }
+                    }
+                    AlterAction::AddForeignKey(c, t, pc, acts) => {
                         write!(f, "ADD FOREIGN KEY ({}) REFERENCES {}", quote_ident(c), quote_ident(t))?;
                         if let Some(pc) = pc {
                             write!(f, " ({})", quote_ident(pc))?;
                         }
-                        Ok(())
+                        write!(f, "{}", fk_actions_sql(acts))
                     }
                     AlterAction::DropConstraint(n, _) => {
                         write!(f, "DROP CONSTRAINT {}", quote_ident(n))
@@ -813,10 +1104,21 @@ impl fmt::Display for Statement {
                 }
             }
             Statement::DropTable { name, .. } => write!(f, "DROP TABLE {}", quote_ident(name)),
+            Statement::CreateView { name, columns, query, or_replace } => {
+                write!(f, "CREATE {}VIEW {}", if *or_replace { "OR REPLACE " } else { "" }, quote_ident(name))?;
+                if !columns.is_empty() {
+                    let c: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+                    write!(f, " ({})", c.join(", "))?;
+                }
+                write!(f, " AS {}", query)
+            }
+            Statement::DropView { name, if_exists } => {
+                write!(f, "DROP VIEW {}{}", if *if_exists { "IF EXISTS " } else { "" }, quote_ident(name))
+            }
             Statement::CreateIndex {
                 name,
                 table,
-                column,
+                columns,
                 unique,
                 if_not_exists,
             } => write!(
@@ -826,7 +1128,7 @@ impl fmt::Display for Statement {
                 if *if_not_exists { "IF NOT EXISTS " } else { "" },
                 quote_ident(name),
                 quote_ident(table),
-                quote_ident(column)
+                columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")
             ),
             Statement::DropIndex { name, .. } => write!(f, "DROP INDEX {}", quote_ident(name)),
             Statement::Insert {
