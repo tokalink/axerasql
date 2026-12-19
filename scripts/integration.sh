@@ -52,12 +52,12 @@ echo "== Node.js (pg)"
 (cd clients/node && npm install --silent >/dev/null && sed "s/port: 7432/port: $PORT/" test.js > test_ci.js && node test_ci.js && rm test_ci.js)
 
 echo "== MySQL/MariaDB: klien mysql, PHP mysqli/PDO, Node mysql2"
-MYSQL="mysql -h 127.0.0.1 -P $MYPORT -u app -p$AXERA_PASSWORD app -N -B"
+MYSQL="mysql --skip-ssl -h 127.0.0.1 -P $MYPORT -u app -p$AXERA_PASSWORD app -N -B"
 test "$($MYSQL -e "SELECT sum(saldo) FROM akun")" = "6000"
 test "$($MYSQL -e "SELECT @@version_comment")" = "AxeraSQL"
-if mysql -h 127.0.0.1 -P $MYPORT -u app -psalah -e "SELECT 1" 2>/dev/null; then echo "password salah DITERIMA (mysql)"; exit 1; fi
-if mysql -h 127.0.0.1 -P $MYPORT -u kasir -pkasir-rahasia-1 app -e "DELETE FROM akun" 2>/dev/null; then echo "DELETE tanpa hak DITERIMA (mysql)"; exit 1; fi
-test "$(mysql -h 127.0.0.1 -P $MYPORT -u kasir -pkasir-rahasia-1 app -N -B -e "SELECT count(*) FROM akun")" = "3"
+if mysql --skip-ssl -h 127.0.0.1 -P $MYPORT -u app -psalah -e "SELECT 1" 2>/dev/null; then echo "password salah DITERIMA (mysql)"; exit 1; fi
+if mysql --skip-ssl -h 127.0.0.1 -P $MYPORT -u kasir -pkasir-rahasia-1 app -e "DELETE FROM akun" 2>/dev/null; then echo "DELETE tanpa hak DITERIMA (mysql)"; exit 1; fi
+test "$(mysql --skip-ssl -h 127.0.0.1 -P $MYPORT -u kasir -pkasir-rahasia-1 app -N -B -e "SELECT count(*) FROM akun")" = "3"
 AXERA_MYSQL_PORT=$MYPORT php clients/php/test_mysql.php | tee "$DATA/phpmy.out"
 grep -q "SEMUA UJI PHP MYSQL LULUS" "$DATA/phpmy.out"
 (cd clients/node && AXERA_MYSQL_PORT=$MYPORT node test_mysql.js)
