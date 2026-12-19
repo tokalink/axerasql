@@ -10,6 +10,7 @@ pub mod lexer;
 pub mod mysqlwire;
 pub mod parser;
 pub mod pgwire;
+pub mod repl;
 pub mod value;
 pub mod wal;
 

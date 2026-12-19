@@ -881,7 +881,13 @@ pub struct Database {
     auth_epoch: u64,
     views: HashMap<String, ViewDef>,
     view_seq: u64,
+    repl: Option<Arc<crate::repl::ReplHub>>,
+    last_repl_lsn: u64,
 }
+
+/// rowid -> slot per tabel selama replay.
+#[derive(Default)]
+pub struct RowidMaps(HashMap<String, HashMap<u64, usize>>);
 
 #[derive(Clone)]
 pub(crate) struct ViewDef {
@@ -918,6 +924,8 @@ impl Database {
             view_seq: 0,
             last_commit_seq: 0,
             auto_flush: true,
+            repl: None,
+            last_repl_lsn: 0,
         }
     }
 
@@ -926,59 +934,85 @@ impl Database {
         fs::create_dir_all(dir).map_err(|e| format!("gagal membuat folder data: {}", e))?;
         let (wal, records) = Wal::open(&dir.join("axerasql.wal"), fsync)
             .map_err(|e| format!("gagal membuka WAL: {}", e))?;
+        let mut db = Database::from_records(&records)?;
+        db.wal = Some(Arc::new(wal));
+        Ok(db)
+    }
+
+    /// Bangun database dari daftar record WAL (replay / snapshot replikasi).
+    pub fn from_records(records: &[Vec<u8>]) -> Result<Database, String> {
         let mut db = Database::in_memory();
-        // rowid -> slot per tabel, hanya selama replay
-        let mut maps: HashMap<String, HashMap<u64, usize>> = HashMap::new();
+        let mut maps = RowidMaps::default();
         for (i, rec) in records.iter().enumerate() {
-            let entries =
-                decode_record(rec).map_err(|e| format!("WAL record {} rusak: {}", i, e))?;
-            for entry in entries {
-                let err = |e: String| format!("replay WAL record {} gagal: {}", i, e);
-                match entry {
-                    LogEntry::Sql(sql) => {
-                        maps.clear();
-                        for stmt in parse_sql(&sql).map_err(err)? {
-                            db.execute(&stmt, 0).map_err(|e| err(e.to_string()))?;
-                        }
-                    }
-                    LogEntry::Insert { table, rowid, row } => {
-                        let t = db
-                            .tables
-                            .get_mut(&table)
-                            .ok_or_else(|| err(format!("tabel {} hilang", table)))?;
-                        let map = maps.entry(table).or_insert_with(|| rowid_map(t));
-                        let slot = t.push_row(row, rowid);
-                        map.insert(rowid, slot);
-                    }
-                    LogEntry::Update { table, rowid, row } => {
-                        let t = db
-                            .tables
-                            .get_mut(&table)
-                            .ok_or_else(|| err(format!("tabel {} hilang", table)))?;
-                        let map = maps.entry(table).or_insert_with(|| rowid_map(t));
-                        let slot = *map
-                            .get(&rowid)
-                            .ok_or_else(|| err(format!("rowid {} tidak ada", rowid)))?;
-                        t.raw_update(slot, row);
-                    }
-                    LogEntry::Delete { table, rowid } => {
-                        let t = db
-                            .tables
-                            .get_mut(&table)
-                            .ok_or_else(|| err(format!("tabel {} hilang", table)))?;
-                        let map = maps.entry(table).or_insert_with(|| rowid_map(t));
-                        if let Some(slot) = map.remove(&rowid) {
-                            t.raw_delete(slot);
-                        }
-                    }
-                }
-            }
+            db.apply_record(rec, &mut maps).map_err(|e| format!("record {}: {}", i, e))?;
         }
         for t in db.tables.values_mut() {
             t.maybe_compact();
         }
-        db.wal = Some(Arc::new(wal));
         Ok(db)
+    }
+
+    /// Terapkan satu record WAL (satu transaksi yang sudah COMMIT).
+    /// `maps` menyimpan rowid -> slot per tabel; dibersihkan saat ada DDL.
+    pub fn apply_record(&mut self, rec: &[u8], maps: &mut RowidMaps) -> Result<(), String> {
+        let maps = &mut maps.0;
+        let entries = decode_record(rec).map_err(|e| format!("record rusak: {}", e))?;
+        for entry in entries {
+            let err = |e: String| format!("replay gagal: {}", e);
+            match entry {
+                LogEntry::Sql(sql) => {
+                    maps.clear();
+                    for stmt in parse_sql(&sql).map_err(err)? {
+                        self.execute(&stmt, 0).map_err(|e| err(e.to_string()))?;
+                    }
+                }
+                LogEntry::Insert { table, rowid, row } => {
+                    let t = self.tables.get_mut(&table).ok_or_else(|| err(format!("tabel {} hilang", table)))?;
+                    let map = maps.entry(table).or_insert_with(|| rowid_map(t));
+                    let slot = t.push_row(row, rowid);
+                    map.insert(rowid, slot);
+                }
+                LogEntry::Update { table, rowid, row } => {
+                    let t = self.tables.get_mut(&table).ok_or_else(|| err(format!("tabel {} hilang", table)))?;
+                    let map = maps.entry(table).or_insert_with(|| rowid_map(t));
+                    let slot = *map.get(&rowid).ok_or_else(|| err(format!("rowid {} tidak ada", rowid)))?;
+                    t.raw_update(slot, row);
+                }
+                LogEntry::Delete { table, rowid } => {
+                    let t = self.tables.get_mut(&table).ok_or_else(|| err(format!("tabel {} hilang", table)))?;
+                    let map = maps.entry(table).or_insert_with(|| rowid_map(t));
+                    if let Some(slot) = map.remove(&rowid) {
+                        t.raw_delete(slot);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ganti seluruh isi database (resync replika) tanpa mengganti WAL & hub.
+    pub fn replace_contents(&mut self, mut other: Database) {
+        other.wal = self.wal.take();
+        other.repl = self.repl.take();
+        other.auto_flush = self.auto_flush;
+        other.last_commit_seq = self.last_commit_seq;
+        other.last_repl_lsn = self.last_repl_lsn;
+        *self = other;
+    }
+
+    /// Pasang hub replikasi: setiap COMMIT dikirim juga ke replika.
+    pub fn set_repl_hub(&mut self, hub: Option<Arc<crate::repl::ReplHub>>) {
+        self.repl = hub;
+    }
+
+    /// Nomor urut replikasi (LSN) COMMIT terakhir.
+    pub fn last_repl_lsn(&self) -> u64 {
+        self.last_repl_lsn
+    }
+
+    /// WAL lokal (dipakai standby untuk menyimpan record dari primary).
+    pub fn wal(&self) -> Option<Arc<Wal>> {
+        self.wal.clone()
     }
 
     /// Handle WAL untuk group commit oleh server.
@@ -1013,6 +1047,11 @@ impl Database {
 
     pub fn is_active(&self, tx: TxId) -> bool {
         self.txns.contains_key(&tx)
+    }
+
+    /// Apakah transaksi sudah mengubah data (dipakai saat demosi HA).
+    pub fn txn_has_writes(&self, tx: TxId) -> bool {
+        self.txns.get(&tx).map_or(false, |t| !t.touched.is_empty() || !t.ddl_log.is_empty())
     }
 
     pub fn transaction_failed(&self, tx: TxId) -> bool {
@@ -1063,8 +1102,12 @@ impl Database {
                 }
             }
             if enc.entries > 0 {
-                let seq = wal.enqueue(&enc.finish());
+                let rec = enc.finish();
+                let seq = wal.enqueue(&rec);
                 self.last_commit_seq = seq;
+                if let Some(h) = &self.repl {
+                    self.last_repl_lsn = h.publish(rec);
+                }
                 if self.auto_flush {
                     if let Err(e) = wal.flush(seq) {
                         return Err(DbError::new("58030", format!("gagal menulis WAL: {}", e)));
@@ -1487,7 +1530,11 @@ impl Database {
             Statement::Deallocate(_) => Ok(QueryResult::command("DEALLOCATE")),
             Statement::Show(name) => Ok(QueryResult {
                 columns: Some(vec![(show_column(name), DataType::Text)]),
-                rows: vec![vec![Value::Text(show_value(name).into())]],
+                rows: vec![vec![Value::Text(if name == "ha_status" {
+                    crate::repl::status_text()
+                } else {
+                    show_value(name).into()
+                })]],
                 tag: "SHOW".into(),
             }),
             Statement::Catalog { sql, columns } => Ok(crate::catalog::answer(self, sql, columns)),
@@ -2454,6 +2501,14 @@ impl Database {
         let Some(wal) = self.wal.clone() else {
             return Ok(());
         };
+        let records = self.snapshot_records();
+        wal.rewrite(&records)
+            .map_err(|e| DbError::new("58030", format!("checkpoint gagal: {}", e)))
+    }
+
+    /// Snapshot seluruh isi yang sudah COMMIT, dalam format record WAL
+    /// (dipakai CHECKPOINT dan sinkronisasi awal replika).
+    pub fn snapshot_records(&self) -> Vec<Vec<u8>> {
         let mut records = Vec::new();
         let mut fks: Vec<Statement> = Vec::new();
         let mut names: Vec<&String> = self.tables.keys().collect();
@@ -2503,8 +2558,9 @@ impl Database {
             }
             records.push(enc.finish());
             let mut enc = TxnEncoder::default();
-            for (slot, row) in t.rows.iter().enumerate() {
-                if let Some(row) = row {
+            for slot in 0..t.rows.len() {
+                // versi yang sudah COMMIT (bukan perubahan transaksi yang masih berjalan)
+                if let Some(row) = t.visible(slot, TxId::MAX) {
                     enc.insert(&t.name, t.rowids[slot], row);
                     if enc.entries >= 2000 {
                         records.push(std::mem::take(&mut enc).finish());
@@ -2534,8 +2590,7 @@ impl Database {
             }
             records.push(enc.finish());
         }
-        wal.rewrite(&records)
-            .map_err(|e| DbError::new("58030", format!("checkpoint gagal: {}", e)))
+        records
     }
 }
 
@@ -2563,7 +2618,14 @@ fn show_value(name: &str) -> &'static str {
         "max_identifier_length" => "63",
         "max_connections" => "1000",
         "lc_collate" | "lc_ctype" | "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C",
-        "default_transaction_read_only" | "transaction_read_only" | "ssl" => "off",
+        "default_transaction_read_only" | "transaction_read_only" | "in_hot_standby" => {
+            if crate::repl::is_standby() {
+                "on"
+            } else {
+                "off"
+            }
+        }
+        "ssl" => "off",
         "block_size" => "8192",
         "application_name" => "",
         _ => "",

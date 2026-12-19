@@ -41,6 +41,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y postgresql-client mariadb-client php-cli php-pgsql php-mysql
       - name: Uji integrasi psql + mysql + PHP + Node.js + restart/WAL
         run: ./scripts/integration.sh
+      - name: Uji HA (replikasi, sync, failover manual & otomatis, fencing)
+        run: ./scripts/ha_test.sh
       - name: Benchmark singkat lewat driver Go pgx (100 ribu baris)
         run: |
           ./target/release/axerasql --memory --port 5433 &

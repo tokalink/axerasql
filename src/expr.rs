@@ -1027,6 +1027,8 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
         },
         "__uservar" => Value::Null,
         "connection_id" | "last_insert_id" | "found_rows" | "row_count" => Value::Int(0),
+        "pg_is_in_recovery" => Value::Bool(crate::repl::is_standby()),
+        "axera_ha_status" => Value::Text(crate::repl::status_text()),
         "uuid" | "gen_random_uuid" => {
             let mut b = crate::auth::random_bytes(16);
             b[6] = (b[6] & 0x0f) | 0x40;
@@ -1095,6 +1097,7 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "week" | "datediff"
                 | "pg_backend_pid" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
                 | "unix_timestamp" => DataType::Int,
+                "pg_is_in_recovery" => DataType::Bool,
                 "__sysvar" => match args.first() {
                     Some(Expr::Literal(Value::Text(n))) if matches!(crate::mysqlwire::sysvar(n), Some(Value::Int(_))) => DataType::Int,
                     _ => DataType::Text,

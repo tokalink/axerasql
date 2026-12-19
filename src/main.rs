@@ -26,6 +26,19 @@ Keamanan:
   --max-message MB     ukuran maksimum satu pesan/query (default 64)
   --log-queries        tampilkan setiap query (password disamarkan)
 
+High availability (replikasi + failover):
+  --repl-port <port>   aktifkan HA; port replikasi di --host (mis. 5544)
+  --repl-key <kunci>   kunci rahasia bersama semua node (min. 16 karakter);
+                       bisa juga lewat env AXERA_REPL_KEY (tidak terlihat di ps)
+  --peers a:p,b:p      alamat replikasi node lain
+  --standby            mulai sebagai standby (hanya saat belum ada file axerasql.ha)
+  --replica-of <a:p>   singkatan: --standby --peers <a:p>
+  --sync-replicas N    COMMIT menunggu N standby menyimpan data (default 0 = async)
+  --sync-timeout MS    batas tunggu sinkron, lalu sementara async (default 10000;
+                       0 = tunggu selamanya, nol kehilangan data)
+  --failover-after S   standby otomatis jadi primary bila primary hilang S detik
+                       (default 0 = manual lewat SELECT pg_promote())
+
 User lain dibuat lewat SQL:
   CREATE USER kasir WITH PASSWORD 'rahasia';
   GRANT SELECT, INSERT ON transaksi TO kasir;
@@ -52,6 +65,13 @@ fn main() {
     let mut auth = pgwire::AuthMode::Scram;
     let mut limits = pgwire::Limits::default();
     let mut log_queries = false;
+    let mut repl_port: Option<String> = None;
+    let mut repl_key: Option<String> = std::env::var("AXERA_REPL_KEY").ok();
+    let mut peers: Vec<String> = Vec::new();
+    let mut start_standby = false;
+    let mut sync_replicas = 0usize;
+    let mut sync_timeout_ms = 10_000u64;
+    let mut failover_after = 0u64;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -85,6 +105,17 @@ fn main() {
                     .unwrap_or(limits.max_message)
             }
             "--log-queries" => log_queries = true,
+            "--repl-port" => repl_port = it.next(),
+            "--repl-key" => repl_key = it.next(),
+            "--peers" => peers.extend(it.next().unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
+            "--standby" => start_standby = true,
+            "--replica-of" => {
+                start_standby = true;
+                peers.extend(it.next());
+            }
+            "--sync-replicas" => sync_replicas = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--sync-timeout" => sync_timeout_ms = it.next().and_then(|v| v.parse().ok()).unwrap_or(sync_timeout_ms),
+            "--failover-after" => failover_after = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "-h" | "--help" => {
                 print!("{}", HELP);
                 return;
@@ -149,6 +180,36 @@ fn main() {
     shared
         .log_queries
         .store(log_queries, std::sync::atomic::Ordering::Relaxed);
+    if let Some(rp) = &repl_port {
+        let key = match &repl_key {
+            Some(k) if k.len() >= 16 => k.clone(),
+            _ => {
+                eprintln!("DITOLAK: HA butuh --repl-key (atau env AXERA_REPL_KEY) minimal 16 karakter, sama di semua node.");
+                std::process::exit(2);
+            }
+        };
+        if memory {
+            eprintln!("DITOLAK: HA butuh data di disk; jangan pakai --memory bersama --repl-port.");
+            std::process::exit(2);
+        }
+        let cfg = axerasql::repl::HaConfig {
+            listen: format!("{}:{}", host, rp),
+            key: axerasql::repl::derive_key(&key),
+            peers: peers.clone(),
+            start_standby,
+            sync_replicas,
+            sync_timeout: std::time::Duration::from_millis(sync_timeout_ms),
+            failover_after: std::time::Duration::from_secs(failover_after),
+            data_dir: Some(data.clone()),
+        };
+        if let Err(e) = axerasql::repl::start(cfg, shared.clone()) {
+            eprintln!("gagal mengaktifkan HA di port {}: {}", rp, e);
+            std::process::exit(1);
+        }
+    } else if !peers.is_empty() || start_standby {
+        eprintln!("DITOLAK: --peers/--standby/--replica-of butuh --repl-port.");
+        std::process::exit(2);
+    }
     if let Some(mp) = mysql_port {
         let addr = format!("{}:{}", host, mp);
         let sh = shared.clone();

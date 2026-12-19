@@ -310,6 +310,36 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                 });
             }
         }
+        "pg_stat_replication" => {
+            if let Some(h) = crate::repl::hub() {
+                let sync_n = h.cfg.sync_replicas;
+                let mut reps = h.replicas();
+                reps.sort_by(|a, b| b.acked.cmp(&a.acked));
+                for (i, r) in reps.iter().enumerate() {
+                    let lsn_now = h.current_lsn();
+                    emit(&|c| match c {
+                        "pid" => Value::Int(i as i64 + 1),
+                        "usename" => text("replication"),
+                        "application_name" => text("axerasql-standby"),
+                        "client_addr" | "client_hostname" => text(r.addr.rsplit_once(':').map_or(&r.addr, |x| x.0)),
+                        "client_port" => Value::Int(r.addr.rsplit_once(':').and_then(|x| x.1.parse().ok()).unwrap_or(0)),
+                        "state" => text(if r.catching_up { "catchup" } else { "streaming" }),
+                        "sent_lsn" => text(&crate::repl::fmt_lsn(r.sent)),
+                        "write_lsn" | "flush_lsn" | "replay_lsn" => text(&crate::repl::fmt_lsn(r.acked)),
+                        "lag_records" => Value::Int(lsn_now.saturating_sub(r.acked) as i64),
+                        "reply_time" => Value::Int(r.last_ack.elapsed().as_millis() as i64),
+                        "sync_priority" => Value::Int(if sync_n > 0 { 1 } else { 0 }),
+                        "sync_state" => text(if sync_n == 0 { "async" } else if i < sync_n { "sync" } else { "potential" }),
+                        "backend_start" => Value::Int(r.since as i64),
+                        _ => Value::Null,
+                    });
+                }
+            }
+        }
+        "" => emit(&|c| match c {
+            "pg_is_in_recovery" => Value::Bool(crate::repl::is_standby()),
+            _ => Value::Null,
+        }),
         _ => {}
     }
 

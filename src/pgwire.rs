@@ -153,6 +153,14 @@ impl Shared {
         self.read()
     }
 
+    pub(crate) fn read_db(&self) -> RwLockReadGuard<'_, Database> {
+        self.read()
+    }
+
+    pub(crate) fn write_db(&self) -> RwLockWriteGuard<'_, Database> {
+        self.write()
+    }
+
     fn write(&self) -> RwLockWriteGuard<'_, Database> {
         self.db.write().unwrap_or_else(|e| e.into_inner())
     }
@@ -193,14 +201,22 @@ impl Shared {
 
     /// Jalankan statement tulis; WAL ditulis SETELAH lock dilepas (group commit).
     fn exec_write(&self, stmt: &Statement, tx: TxId) -> Result<QueryResult, DbError> {
-        let (r, seq) = {
+        let (r, seq, lsn) = {
             let mut db = self.write();
+            let before = db.last_repl_lsn();
             let r = db.execute(stmt, tx);
-            (r, db.last_commit_seq())
+            let after = db.last_repl_lsn();
+            (r, db.last_commit_seq(), if after != before { after } else { 0 })
         };
         if let Some(w) = &self.wal {
             w.flush(seq)
                 .map_err(|e| DbError::new("58030", format!("gagal menulis WAL: {}", e)))?;
+        }
+        // replikasi sinkron: balas klien setelah standby menyimpan transaksi ini
+        if lsn > 0 {
+            if let Some(h) = crate::repl::hub() {
+                h.wait_sync(lsn);
+            }
         }
         r
     }
@@ -285,11 +301,72 @@ impl Session {
         }
     }
 
+    /// Standby hanya menerima pembacaan; transaksi tulis yang tersisa dari masa
+    /// primary (sebelum demosi) dibatalkan saat COMMIT.
+    fn standby_guard(&mut self, stmt: &Statement) -> Result<(), DbError> {
+        let ro_err = || {
+            DbError::new(
+                "25006",
+                "server ini STANDBY (read-only); kirim penulisan ke primary",
+            )
+        };
+        match stmt {
+            Statement::Commit => {
+                if self.in_txn && self.shared.read().txn_has_writes(self.tx) {
+                    self.shared.write().rollback(self.tx);
+                    self.in_txn = false;
+                    self.txn_failed = false;
+                    self.tx = self.shared.new_tx();
+                    self.shared.notify();
+                    return Err(ro_err());
+                }
+                Ok(())
+            }
+            Statement::Begin
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::RollbackTo(_)
+            | Statement::Checkpoint => Ok(()),
+            s if s.is_read_only() => Ok(()),
+            _ => Err(ro_err()),
+        }
+    }
+
+    /// pg_promote() (khusus superuser).
+    fn ha_function(&mut self, stmt: &Statement) -> Option<Result<QueryResult, DbError>> {
+        let Statement::Select(s) = stmt else { return None };
+        let [crate::ast::SelectItem::Expr(crate::ast::Expr::Function(name, _), alias)] = s.items.as_slice() else {
+            return None;
+        };
+        if name != "pg_promote" || s.from.is_some() {
+            return None;
+        }
+        if self.user.is_some() && !self.superuser {
+            return Some(Err(DbError::new("42501", "pg_promote() hanya untuk superuser")));
+        }
+        let col = alias.clone().unwrap_or_else(|| "pg_promote".into());
+        Some(match crate::repl::promote(Duration::from_secs(10)) {
+            Ok(ok) => Ok(QueryResult {
+                columns: Some(vec![(col, crate::value::DataType::Bool)]),
+                rows: vec![vec![Value::Bool(ok)]],
+                tag: "SELECT 1".into(),
+            }),
+            Err(e) => Err(DbError::new("55000", e)),
+        })
+    }
+
     fn run_stmt_inner(&mut self, stmt: &Statement) -> Result<QueryResult, DbError> {
         let sh = self.shared.clone();
         if self.user.is_some() && !matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback) {
             let db = sh.read();
             self.check_access(&db, stmt)?;
+        }
+        if crate::repl::is_standby() {
+            self.standby_guard(stmt)?;
+        }
+        if let Some(r) = self.ha_function(stmt) {
+            return r;
         }
         match stmt {
             Statement::Begin => {
@@ -822,6 +899,9 @@ impl Conn {
             ("standard_conforming_strings", "on"),
             ("IntervalStyle", "postgres"),
             ("is_superuser", if su { "on" } else { "off" }),
+            // dipakai libpq/pgx untuk target_session_attrs=read-write|standby
+            ("in_hot_standby", if crate::repl::is_standby() { "on" } else { "off" }),
+            ("default_transaction_read_only", if crate::repl::is_standby() { "on" } else { "off" }),
             ("application_name", ""),
         ] {
             let mut b = Vec::new();
@@ -1256,6 +1336,7 @@ const CATALOG_MARKERS: &[&str] = &[
     "obj_description",
     "col_description",
     "pg_encoding_to_char",
+    "pg_stat_replication",
 ];
 
 /// Parse SQL; query katalog yang belum didukung dijawab hasil kosong (bukan error).
