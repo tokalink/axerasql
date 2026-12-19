@@ -413,7 +413,7 @@ impl MyConn {
         let plugin = if plugin.is_empty() { NATIVE.to_string() } else { plugin };
 
         let has_users = shared.read().has_users();
-        let user = if user.is_empty() { "root".to_string() } else { user };
+        let user = if user.is_empty() { crate::catalog::DEFAULT_ADMIN.to_string() } else { user };
         if has_users {
             let creds = shared.read().user(&user).and_then(|u| u.creds.clone());
             let ok = self.authenticate(&scramble, &plugin, token, creds.as_ref())?;

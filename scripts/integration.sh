@@ -44,12 +44,12 @@ if PGPASSWORD=kasir-rahasia-1 $KASIR -v ON_ERROR_STOP=1 -c "DROP TABLE akun" 2>/
 grep -aq "kasir-rahasia-1" "$DATA/axerasql.wal" && { echo "password tersimpan polos di WAL"; exit 1; }
 
 echo "== PHP (PDO pgsql)"
-sed "s/port=5433/port=$PORT/" clients/php/test.php > "$DATA/test.php"
+sed "s/port=7432/port=$PORT/" clients/php/test.php > "$DATA/test.php"
 php "$DATA/test.php" | tee "$DATA/php.out"
 grep -q "PHP OK" "$DATA/php.out"
 
 echo "== Node.js (pg)"
-(cd clients/node && npm install --silent >/dev/null && sed "s/port: 5433/port: $PORT/" test.js > test_ci.js && node test_ci.js && rm test_ci.js)
+(cd clients/node && npm install --silent >/dev/null && sed "s/port: 7432/port: $PORT/" test.js > test_ci.js && node test_ci.js && rm test_ci.js)
 
 echo "== MySQL/MariaDB: klien mysql, PHP mysqli/PDO, Node mysql2"
 MYSQL="mysql -h 127.0.0.1 -P $MYPORT -u app -p$AXERA_PASSWORD app -N -B"

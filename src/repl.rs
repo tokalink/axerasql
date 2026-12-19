@@ -8,7 +8,7 @@
 //!   menerapkannya, lalu mengirim ACK.
 //! - Replikasi sinkron (`--sync-replicas N`): COMMIT baru dibalas ke klien setelah
 //!   N standby menyimpan record-nya, jadi failover tidak kehilangan transaksi.
-//! - Failover: `SELECT pg_promote()` di standby, atau otomatis
+//! - Failover: `SELECT axera_promote()` di standby, atau otomatis
 //!   (`--failover-after detik`). Setiap promosi menaikkan "term" (disimpan di
 //!   file `axerasql.ha`); node yang term-nya lebih rendah otomatis turun menjadi
 //!   standby (fencing, mencegah dua primary / split-brain).
@@ -819,7 +819,7 @@ fn supervisor(hub: Arc<ReplHub>, sh: Arc<Shared>) {
     loop {
         if is_standby() {
             if PROMOTE.swap(false, Ordering::AcqRel) {
-                become_primary(&hub, "pg_promote()");
+                become_primary(&hub, "axera_promote()");
                 continue;
             }
             // cari primary dengan term tertinggi di antara peer

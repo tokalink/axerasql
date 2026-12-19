@@ -45,11 +45,11 @@ jobs:
         run: ./scripts/ha_test.sh
       - name: Benchmark singkat lewat driver Go pgx (100 ribu baris)
         run: |
-          ./target/release/axerasql --memory --port 5433 &
+          ./target/release/axerasql --memory --port 7432 &
           sleep 1
           cd bench/postgres-axerasql
-          go run . -url "postgres://app@127.0.0.1:5433/app?sslmode=disable" -name AxeraSQL -rows 100000 -dur 2s
+          go run . -url "postgres://app@127.0.0.1:7432/app?sslmode=disable" -name AxeraSQL -rows 100000 -dur 2s
       - name: Benchmark singkat lewat driver Go MySQL (protokol MySQL, 100 ribu baris)
-        run: cd bench/mysql && go run . -url "root@tcp(127.0.0.1:3306)/app" -name AxeraSQL-mysql -rows 100000 -dur 2s
+        run: cd bench/mysql && go run . -url "axera@tcp(127.0.0.1:7306)/app" -name AxeraSQL-mysql -rows 100000 -dur 2s
       - name: Uji driver Rust tokio-postgres (server dari langkah sebelumnya)
         run: cd clients/rust && cargo run --release

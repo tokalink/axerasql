@@ -1011,12 +1011,12 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
             .find(|v| !v.is_null())
             .unwrap_or(Value::Null),
         "concat" => Value::Text(vals.iter().filter_map(|v| v.to_text()).collect()),
-        "current_user" | "session_user" | "user" | "current_role" => Value::Text("postgres".into()),
+        "current_user" | "session_user" | "user" | "current_role" => Value::Text(crate::catalog::session_user()),
         "current_database" | "current_catalog" => Value::Text("axerasql".into()),
         "current_schema" => Value::Text("public".into()),
         "pg_backend_pid" => Value::Int(std::process::id() as i64),
         "version" => Value::Text(format!(
-            "PostgreSQL 16.0 (AxeraSQL {})",
+            "AxeraSQL {} (kompatibel PostgreSQL 16.0 & MySQL 8.0)",
             env!("CARGO_PKG_VERSION")
         )),
         // Fungsi gaya MySQL; nilai per-sesi diganti oleh lapisan protokol MySQL.
@@ -1027,7 +1027,8 @@ pub(crate) fn call_function(name: &str, args: &[Expr], row: &[Value]) -> Result<
         },
         "__uservar" => Value::Null,
         "connection_id" | "last_insert_id" | "found_rows" | "row_count" => Value::Int(0),
-        "pg_is_in_recovery" => Value::Bool(crate::repl::is_standby()),
+        "axera_is_standby" | "pg_is_in_recovery" => Value::Bool(crate::repl::is_standby()),
+        "axera_role" => Value::Text(crate::repl::role_name().into()),
         "axera_ha_status" => Value::Text(crate::repl::status_text()),
         "uuid" | "gen_random_uuid" => {
             let mut b = crate::auth::random_bytes(16);
@@ -1097,7 +1098,7 @@ pub(crate) fn expr_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "week" | "datediff"
                 | "pg_backend_pid" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
                 | "unix_timestamp" => DataType::Int,
-                "pg_is_in_recovery" => DataType::Bool,
+                "axera_is_standby" | "pg_is_in_recovery" => DataType::Bool,
                 "__sysvar" => match args.first() {
                     Some(Expr::Literal(Value::Text(n))) if matches!(crate::mysqlwire::sysvar(n), Some(Value::Int(_))) => DataType::Int,
                     _ => DataType::Text,

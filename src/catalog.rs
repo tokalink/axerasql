@@ -11,6 +11,29 @@ use crate::lexer::{tokenize, Token};
 use crate::value::{DataType, Value};
 
 pub const DB_NAME: &str = "axerasql";
+/// Nama user admin bawaan AxeraSQL.
+pub const AXERA_REPLICATION_COLS: &[&str] = &[
+    "standby", "state", "mode", "sent_lsn", "acked_lsn", "primary_lsn", "lag_records", "last_ack_ms", "connected_since",
+];
+pub const DEFAULT_ADMIN: &str = "axera";
+
+std::thread_local! {
+    static SESSION_USER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Catat user sesi yang sedang dijalankan thread ini (untuk current_user).
+pub fn set_session_user(u: Option<&str>) {
+    SESSION_USER.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_deref() != u {
+            *c = u.map(str::to_string);
+        }
+    });
+}
+
+pub fn session_user() -> String {
+    SESSION_USER.with(|c| c.borrow().clone()).unwrap_or_else(|| DEFAULT_ADMIN.to_string())
+}
 const NS_PUBLIC: i64 = 2200;
 const TABLE_OID_BASE: i64 = 16384;
 
@@ -107,6 +130,16 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
     let tokens = lenient_tokens(sql);
     let lower = sql.to_lowercase();
     let source = main_source(&tokens);
+    let star: Vec<String>;
+    let select_star = tokens
+        .windows(2)
+        .any(|w| w[0] == Token::Ident("select".into()) && w[1] == Token::Star);
+    let cols = if source == "axera_replication" && select_star {
+        star = AXERA_REPLICATION_COLS.iter().map(|s| s.to_string()).collect();
+        &star[..]
+    } else {
+        cols
+    };
     let (nums, strs) = literals(&tokens);
     let tables: Vec<&Table> = db.all_tables();
 
@@ -165,7 +198,7 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
             "datname" | "databasename" | "name" => text(DB_NAME),
             "datistemplate" => Value::Bool(false),
             "datallowconn" => Value::Bool(true),
-            "databaseowner" | "owner" | "rolname" | "datdba" => text("postgres"),
+            "databaseowner" | "owner" | "rolname" | "datdba" => text(DEFAULT_ADMIN),
             "datcollate" | "datctype" => text("C"),
             "datconnlimit" => Value::Int(-1),
             "spcname" | "tablespace" => text("pg_default"),
@@ -176,12 +209,12 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
         "pg_tablespace" => emit(&|c| match c {
             "oid" => Value::Int(1663),
             "spcname" | "name" => text("pg_default"),
-            "spcowner" | "owner" => text("postgres"),
+            "spcowner" | "owner" => text(DEFAULT_ADMIN),
             _ => Value::Null,
         }),
         "pg_roles" | "pg_user" | "pg_authid" | "pg_shadow" => emit(&|c| match c {
             "oid" | "usesysid" => Value::Int(10),
-            "rolname" | "usename" | "name" => text("postgres"),
+            "rolname" | "usename" | "name" => text(DEFAULT_ADMIN),
             "rolsuper" | "usesuper" | "rolinherit" | "rolcreaterole" | "rolcreatedb"
             | "rolcanlogin" | "usecreatedb" => Value::Bool(true),
             "rolconnlimit" => Value::Int(-1),
@@ -196,7 +229,7 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                 emit(&|c| match c {
                     "oid" | "nspoid" => Value::Int(NS_PUBLIC),
                     "nspname" | "schemaname" | "schema_name" | "name" => text("public"),
-                    "nspowner" | "owner" | "schema_owner" | "rolname" => text("postgres"),
+                    "nspowner" | "owner" | "schema_owner" | "rolname" => text(DEFAULT_ADMIN),
                     "catalog_name" => text(DB_NAME),
                     _ => Value::Null,
                 });
@@ -226,7 +259,7 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                         "relkind" => text("r"),
                         "type" => text("table"),
                         "table_type" => text("BASE TABLE"),
-                        "relowner" | "owner" | "tableowner" | "rolname" => text("postgres"),
+                        "relowner" | "owner" | "tableowner" | "rolname" => text(DEFAULT_ADMIN),
                         "reltuples" | "n_live_tup" | "rows" | "row_count" => Value::Int(n),
                         "relhasindex" | "hasindexes" => Value::Bool(has_index),
                         "relpersistence" => text("p"),
@@ -310,6 +343,29 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
                 });
             }
         }
+        "axera_replication" => {
+            if let Some(h) = crate::repl::hub() {
+                let sync_n = h.cfg.sync_replicas;
+                let mut reps = h.replicas();
+                reps.sort_by(|a, b| b.acked.cmp(&a.acked));
+                let lsn_now = h.current_lsn();
+                for (i, r) in reps.iter().enumerate() {
+                    emit(&|c| match c {
+                        "standby" | "addr" => text(&r.addr),
+                        "state" => text(if r.catching_up { "catchup" } else { "streaming" }),
+                        "sent_lsn" => Value::Int(r.sent as i64),
+                        "acked_lsn" => Value::Int(r.acked as i64),
+                        "primary_lsn" => Value::Int(lsn_now as i64),
+                        "lag_records" => Value::Int(lsn_now.saturating_sub(r.acked) as i64),
+                        "last_ack_ms" => Value::Int(r.last_ack.elapsed().as_millis() as i64),
+                        "mode" | "sync_state" => text(if sync_n == 0 { "async" } else if i < sync_n { "sync" } else { "potential" }),
+                        "connected_since" => Value::Int(r.since as i64),
+                        _ => Value::Null,
+                    });
+                }
+            }
+        }
+        // nama kompatibilitas untuk tool pemantau gaya PostgreSQL
         "pg_stat_replication" => {
             if let Some(h) = crate::repl::hub() {
                 let sync_n = h.cfg.sync_replicas;
@@ -337,7 +393,7 @@ pub fn answer(db: &Database, sql: &str, cols: &[String]) -> QueryResult {
             }
         }
         "" => emit(&|c| match c {
-            "pg_is_in_recovery" => Value::Bool(crate::repl::is_standby()),
+            "pg_is_in_recovery" | "axera_is_standby" => Value::Bool(crate::repl::is_standby()),
             _ => Value::Null,
         }),
         _ => {}

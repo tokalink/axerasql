@@ -1,7 +1,7 @@
 // Uji koneksi Node.js (pg) ke AxeraSQL
 const { Pool } = require('pg');
 (async () => {
-  const pool = new Pool({ host: '127.0.0.1', port: 5433, user: process.env.AXERA_USER || 'app', password: process.env.AXERA_PASSWORD || '', database: 'app' });
+  const pool = new Pool({ host: '127.0.0.1', port: 7432, user: process.env.AXERA_USER || 'app', password: process.env.AXERA_PASSWORD || '', database: 'app' });
   await pool.query('DROP TABLE IF EXISTS node_order');
   await pool.query('CREATE TABLE node_order (id BIGSERIAL PRIMARY KEY, pelanggan TEXT, total NUMERIC(12,2), lunas BOOLEAN)');
   for (const [p, t, l] of [['Sari', 150000.5, true], ['Dewi', 99000, false], ['Sari', 50000, true]]) {

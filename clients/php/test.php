@@ -1,6 +1,6 @@
 <?php
 // Uji koneksi PHP (PDO pgsql) ke AxeraSQL
-$pdo = new PDO("pgsql:host=127.0.0.1;port=5433;dbname=app", getenv("AXERA_USER") ?: "app", getenv("AXERA_PASSWORD") ?: "");
+$pdo = new PDO("pgsql:host=127.0.0.1;port=7432;dbname=app", getenv("AXERA_USER") ?: "app", getenv("AXERA_PASSWORD") ?: "");
 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 $pdo->exec("DROP TABLE IF EXISTS php_akun");
 $pdo->exec("CREATE TABLE php_akun (id SERIAL PRIMARY KEY, nama VARCHAR(100) NOT NULL, saldo BIGINT, aktif BOOLEAN)");

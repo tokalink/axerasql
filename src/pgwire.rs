@@ -333,19 +333,19 @@ impl Session {
         }
     }
 
-    /// pg_promote() (khusus superuser).
+    /// axera_promote() (alias kompatibilitas: pg_promote), khusus superuser.
     fn ha_function(&mut self, stmt: &Statement) -> Option<Result<QueryResult, DbError>> {
         let Statement::Select(s) = stmt else { return None };
         let [crate::ast::SelectItem::Expr(crate::ast::Expr::Function(name, _), alias)] = s.items.as_slice() else {
             return None;
         };
-        if name != "pg_promote" || s.from.is_some() {
+        if !matches!(name.as_str(), "axera_promote" | "pg_promote") || s.from.is_some() {
             return None;
         }
         if self.user.is_some() && !self.superuser {
-            return Some(Err(DbError::new("42501", "pg_promote() hanya untuk superuser")));
+            return Some(Err(DbError::new("42501", "axera_promote() hanya untuk superuser")));
         }
-        let col = alias.clone().unwrap_or_else(|| "pg_promote".into());
+        let col = alias.clone().unwrap_or_else(|| name.clone());
         Some(match crate::repl::promote(Duration::from_secs(10)) {
             Ok(ok) => Ok(QueryResult {
                 columns: Some(vec![(col, crate::value::DataType::Bool)]),
@@ -358,6 +358,7 @@ impl Session {
 
     fn run_stmt_inner(&mut self, stmt: &Statement) -> Result<QueryResult, DbError> {
         let sh = self.shared.clone();
+        crate::catalog::set_session_user(self.user.as_deref());
         if self.user.is_some() && !matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback) {
             let db = sh.read();
             self.check_access(&db, stmt)?;
@@ -1337,6 +1338,7 @@ const CATALOG_MARKERS: &[&str] = &[
     "col_description",
     "pg_encoding_to_char",
     "pg_stat_replication",
+    "axera_replication",
 ];
 
 /// Parse SQL; query katalog yang belum didukung dijawab hasil kosong (bukan error).

@@ -10,15 +10,15 @@ Pemakaian:
 
 Opsi server:
   --host <alamat>      default 127.0.0.1
-  --port <port>        port protokol PostgreSQL (default 5433)
-  --mysql-port <port>  port protokol MySQL/MariaDB (default 3306)
+  --port <port>        port protokol PostgreSQL (default 7432; alias --pg-port)
+  --mysql-port <port>  port protokol MySQL/MariaDB (default 7306)
   --no-mysql           matikan protokol MySQL/MariaDB
   --data <folder>      folder data (default ./data)
   --memory             tanpa file (data hilang saat server mati)
   --fsync              fsync setiap commit (paling aman, lebih lambat)
 
 Keamanan:
-  --user <nama>        nama user admin (default postgres)
+  --user <nama>        nama user admin (default axera)
   --password <pw>      password user admin; disimpan sebagai hash SCRAM-SHA-256
                        (wajib bila --host bukan localhost)
   --auth <mode>        scram (default) | password (cleartext, untuk klien lama)
@@ -27,7 +27,7 @@ Keamanan:
   --log-queries        tampilkan setiap query (password disamarkan)
 
 High availability (replikasi + failover):
-  --repl-port <port>   aktifkan HA; port replikasi di --host (mis. 5544)
+  --repl-port <port>   aktifkan HA; port replikasi di --host (mis. 7544)
   --repl-key <kunci>   kunci rahasia bersama semua node (min. 16 karakter);
                        bisa juga lewat env AXERA_REPL_KEY (tidak terlihat di ps)
   --peers a:p,b:p      alamat replikasi node lain
@@ -37,7 +37,7 @@ High availability (replikasi + failover):
   --sync-timeout MS    batas tunggu sinkron, lalu sementara async (default 10000;
                        0 = tunggu selamanya, nol kehilangan data)
   --failover-after S   standby otomatis jadi primary bila primary hilang S detik
-                       (default 0 = manual lewat SELECT pg_promote())
+                       (default 0 = manual lewat SELECT axera_promote())
 
 User lain dibuat lewat SQL:
   CREATE USER kasir WITH PASSWORD 'rahasia';
@@ -55,13 +55,13 @@ fn main() {
         return;
     }
     let mut host = "127.0.0.1".to_string();
-    let mut port = "5433".to_string();
-    let mut mysql_port: Option<String> = Some("3306".to_string());
+    let mut port = "7432".to_string();
+    let mut mysql_port: Option<String> = Some("7306".to_string());
     let mut data = PathBuf::from("./data");
     let mut memory = false;
     let mut fsync = false;
     let mut password: Option<String> = None;
-    let mut user = "postgres".to_string();
+    let mut user = axerasql::catalog::DEFAULT_ADMIN.to_string();
     let mut auth = pgwire::AuthMode::Scram;
     let mut limits = pgwire::Limits::default();
     let mut log_queries = false;
@@ -76,7 +76,7 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--host" => host = it.next().unwrap_or(host),
-            "--port" => port = it.next().unwrap_or(port),
+            "--port" | "--pg-port" => port = it.next().unwrap_or(port),
             "--mysql-port" => mysql_port = it.next(),
             "--no-mysql" => mysql_port = None,
             "--data" => data = it.next().map(PathBuf::from).unwrap_or(data),
